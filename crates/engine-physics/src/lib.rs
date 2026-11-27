@@ -1,0 +1,28 @@
+//! Rigid-body physics behind a swappable [`PhysicsBackend`].
+//!
+//! Each world with physics components gets a [`Physics`] system that owns one
+//! backend. `ENGINE_PHYSICS` picks the backend. See docs/notes/physics.md.
+
+pub mod backend;
+mod components;
+#[cfg(feature = "rapier")]
+mod rapier;
+mod system;
+
+pub use backend::{
+    BodyDesc, BodyKind, GRAVITY, PhysicsBackend, Shape, ShapeDesc, backends, register,
+};
+pub use components::{BoxCollider, CapsuleCollider, RigidBody, SphereCollider, Surface};
+pub use system::{Physics, STEP};
+
+pub fn register_components() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        engine_core::script::register(&[
+            engine_core::ComponentType::of::<RigidBody>(),
+            engine_core::ComponentType::of::<BoxCollider>(),
+            engine_core::ComponentType::of::<SphereCollider>(),
+            engine_core::ComponentType::of::<CapsuleCollider>(),
+        ]);
+    });
+}

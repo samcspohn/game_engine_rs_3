@@ -60,7 +60,7 @@ impl ComponentRef<T>
 
 ```rust
 pub struct World
-pub trait System: Send
+pub trait System: std::any::Any + Send
 impl World
   pub fn handle(&self) -> WorldHandle
   pub fn id(&self) -> WorldId
@@ -86,6 +86,7 @@ impl World
   pub fn get_all_components<T>(&self) -> impl Iterator<Item = (EntityView<'_>, &Mutex<T>)> where T: Component + Send + Sync + 'static,
   pub fn get(&self, path: &(impl Lookup + ?Sized)) -> Option<EntityView<'_>>
   pub fn add_system(&self, system: impl System + 'static)
+  pub fn system_mut<S: System>(&mut self) -> Option<&mut S>
 pub struct EntityView<'a>
 impl EntityView<'a>
   pub fn id(&self) -> Entity

@@ -20,8 +20,8 @@ inside it.
 | `editor::inspector` | [editor/inspector.md](editor/inspector.md) | 61 | — |
 | `editor::new_project` | [editor/new_project.md](editor/new_project.md) | 110 | — |
 | `editor::settings` | [editor/settings.md](editor/settings.md) | 111 | `Settings` |
-| `engine` | [engine.md](engine.md) | 377 | — |
-| `engine-core::component` | [engine-core/component.md](engine-core/component.md) | 1206 | `Component`, `ComponentRef`, `ComponentRegistry`, `ComponentStorage`, `Entity`, `EntityMut`, `EntityRef`, `EntityView`, `System`, `World` |
+| `engine` | [engine.md](engine.md) | 386 | — |
+| `engine-core::component` | [engine-core/component.md](engine-core/component.md) | 1225 | `Component`, `ComponentRef`, `ComponentRegistry`, `ComponentStorage`, `Entity`, `EntityMut`, `EntityRef`, `EntityView`, `System`, `World` |
 | `engine-core::mesh` | [engine-core/mesh.md](engine-core/mesh.md) | 223 | `Aabb`, `Mesh`, `Vertex` |
 | `engine-core::transform` | [engine-core/transform.md](engine-core/transform.md) | 1308 | `Children`, `Dirty`, `Lookup`, `Name`, `Path`, `PerfCounter`, `PerfCounterDisplay`, `StaticPerfCounters`, `Symbol`, `Transform`, `TransformGuard`, `TransformHierarchy`, `WorldId`, `_Transform` |
 | `engine-core::util` | [engine-core/util/index.md](engine-core/util/index.md) | 690 | `Avail`, `BackendKind`, `BitmapTaskLayout`, `Config`, `Container`, `DispatchTiming`, `MempolicyGuard`, `NumaNode`, `NumaTopology`, `Pool`, `PoolConfig`, `Scope`, `SegStorage`, `Storage`, +1 more |
@@ -41,6 +41,7 @@ inside it.
 | `engine-core::worlds` | [engine-core/worlds.md](engine-core/worlds.md) | 167 | `WorldHandle` |
 | `engine-derive` | [engine-derive.md](engine-derive.md) | 154 | — |
 | `engine-editor-api` | [engine-editor-api.md](engine-editor-api.md) | 127 | — |
+| `engine-physics` | [engine-physics.md](engine-physics.md) | 547 | `Backend`, `BodyDesc`, `BodyKind`, `BoxCollider`, `CapsuleCollider`, `Physics`, `PhysicsBackend`, `RigidBody`, `Shape`, `ShapeDesc`, `SphereCollider`, `Surface` |
 | `engine-render::assets` | [engine-render/assets.md](engine-render/assets.md) | 574 | `GpuMaterial`, `GpuMaterialStore`, `GpuMeshStore`, `GpuTextureStore`, `MeshTableEntry` |
 | `engine-render::ui` | [engine-render/ui/index.md](engine-render/ui/index.md) | 1089 | `BarMenu`, `Button`, `ButtonStyle`, `Checkbox`, `CheckboxStyle`, `DockSpace`, `DockStyle`, `Drag`, `DragNode`, `DragPanel`, `DropMark`, `Dropped`, `Event`, `Events`, +48 more |
 | `engine-render::camera` | [engine-render/camera.md](engine-render/camera.md) | 1260 | `CameraHandle`, `CameraResolution`, `CameraSceneResources`, `CameraState`, `DrawPlan`, `RenderCamera`, `WorldSource` |

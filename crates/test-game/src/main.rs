@@ -66,6 +66,10 @@ struct Args {
     /// background decode completes.
     #[arg(long)]
     glb: Option<String>,
+
+    /// Drop this many physics cubes onto a ground plane instead.
+    #[arg(long)]
+    physics: Option<u32>,
 }
 
 // ─── Scene construction ─────────────────────────────────────────────────────
@@ -132,6 +136,41 @@ fn build_grid_scene(n: usize, static_scene: bool, root: &WorldHandle) {
     }
 
     // root
+}
+
+fn build_physics_scene(n: u32, root: &WorldHandle) {
+    use engine::physics::{BoxCollider, RigidBody};
+    let side = (n as f32).cbrt().ceil() as u32;
+    let ground = _Transform {
+        position: Vec3::new(0.0, -1.0, 0.0),
+        scale: Vec3::new(side as f32 * 4.0, 1.0, side as f32 * 4.0),
+        .._Transform::default()
+    };
+    root.spawn(ground, |mut e| {
+        e.add_component(MeshRenderer::new(SHAPE_PATHS[0]))
+            .add_component(BoxCollider::default());
+    });
+    let distance = side as f32 * 8.0;
+    root.spawn(_Transform::default(), move |mut e| {
+        let mut orbit = OrbitController::new();
+        (orbit.target, orbit.distance) = (Vec3::new(0.0, side as f32, 0.0), distance);
+        e.add_component(orbit).add_component(CameraComponent::new());
+    });
+    for i in 0..n {
+        let (x, y, z) = (i % side, i / side / side, (i / side) % side);
+        let at = |c: u32| (c as f32 - side as f32 * 0.5) * 3.0;
+        let t = _Transform {
+            position: Vec3::new(at(x), 2.0 + y as f32 * 3.0, at(z)),
+            rotation: Quat::from_rotation_y(i as f32 * 0.37) * Quat::from_rotation_x(0.2),
+            scale: Vec3::splat(0.5),
+            .._Transform::default()
+        };
+        root.spawn(t, |mut e| {
+            e.add_component(MeshRenderer::new(SHAPE_PATHS[0]))
+                .add_component(RigidBody::default())
+                .add_component(BoxCollider::default());
+        });
+    }
 }
 
 /// Spawn the scene's camera entity: an `OrbitController` (mouse-driven
@@ -206,6 +245,7 @@ fn main() {
     // asked for — which is what makes the editor's play button and this
     // binary show the same thing.
     match args.shapes {
+        _ if let Some(n) = args.physics => build_physics_scene(n, &root),
         1 => load_startup(&root),
         n => {
             build_grid_scene(n, args.static_scene, &root);

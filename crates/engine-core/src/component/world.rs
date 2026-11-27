@@ -59,7 +59,7 @@ pub struct World {
 }
 
 /// Stepping is deferred until after component `update` on a simulating frame.
-pub trait System: Send {
+pub trait System: std::any::Any + Send {
     fn step(&mut self, world: &World, dt: f32);
 }
 
@@ -384,6 +384,12 @@ impl World {
 
     pub fn add_system(&self, system: impl System + 'static) {
         self.systems.lock().push(Box::new(system));
+    }
+
+    /// Returns the first system of type `S`. Components use this to reach a shared system.
+    pub fn system_mut<S: System>(&mut self) -> Option<&mut S> {
+        let mut systems = self.systems.get_mut().iter_mut();
+        systems.find_map(|s| (s.as_mut() as &mut dyn std::any::Any).downcast_mut())
     }
 }
 

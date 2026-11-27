@@ -11,6 +11,12 @@
 - the release `test-game` build warns about an unused import
 - a `GpuStep` can't draw yet: no per-camera scene-pass hook, which particles need
 
+- physics: a fixed body doesn't follow its transform when moved during play
+- physics: editing a collider during play doesn't rebuild its body
+- physics: a collider on a child entity isn't merged into its parent's body
+- physics: no interpolation between fixed steps
+- physics: `rapier-parallel` runs on a rayon pool of its own, not the engine's
+
 ## Put off
 
 - moving a resource file breaks the scenes that point at it
@@ -23,3 +29,5 @@
 - a project that is only scenes has no stock player binary to package
 - no written Vulkan feature floor, and no clean failure below it
 - no asset cooking: no transcode, pre-bake or pack file
+- no PhysX or in-house physics backend yet, only the seam for one
+- no physics queries (raycasts), joints or collision events

@@ -12,4 +12,5 @@ crate-type = ["rlib", "dylib"]
 [dependencies]
 engine-core.workspace   = true
 engine-render.workspace = true
+engine-physics.workspace = true
 glam.workspace          = true

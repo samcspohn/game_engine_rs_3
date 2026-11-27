@@ -358,8 +358,8 @@ const MAX_FRAMES_IN_FLIGHT: usize = 4;
 /// `TransformGpuShared::host_wait` gate on frame `N-2` instead of `N-1`.
 pub(crate) const STAGING_SLOTS: usize = 2;
 
-/// Sample the system clock only every N frames (must be a power of two).
-const FRAMES_PER_FPS_SAMPLE: u32 = 128;
+/// How often the FPS line prints. Its numbers average every frame since the last print.
+const FPS_WINDOW_TIME: std::time::Duration = std::time::Duration::from_millis(200);
 
 /// A raw pointer handed to parallel tasks that each touch a disjoint range.
 pub(crate) struct SyncMut<T>(pub *mut T);
@@ -485,7 +485,7 @@ impl PhaseAcc {
 ///
 /// Each phase is recorded by calling the corresponding `record_*(ns)` from
 /// the per-frame loop. The window is the same as `FpsTracker`'s
-/// (`FRAMES_PER_FPS_SAMPLE` frames AND ≥ 1 second of wall time), so the
+/// (`FPS_WINDOW_TIME`), so the
 /// per-phase numbers line up 1:1 with the FPS line above them.
 struct FrameStats {
     last_print: Instant,
@@ -642,85 +642,83 @@ impl FrameStats {
     /// host-sync experiment is unambiguous about which mode produced it.
     fn tick(&mut self, wait_mode: &str, staging_mode: &str) {
         self.frame_count += 1;
-        if self.frame_count & (FRAMES_PER_FPS_SAMPLE - 1) == 0 {
-            let elapsed = self.last_print.elapsed();
-            if elapsed.as_secs() >= 1 {
-                let fps = self.frame_count as f64 / elapsed.as_secs_f64();
-                println!(
-                    "FPS: {:.0}  ({:.3} ms/frame)  [wait={} staging={}] | us min/avg/max  acquire {} | host_wait_compute {} | host_staging {} [locks {} | setup {} | parallel {} | parents {} | steps {}] | sim_update {}",
-                    fps,
-                    1000.0 / fps,
-                    wait_mode,
-                    staging_mode,
-                    self.acquire.fmt_us(),
-                    self.host_wait_compute.fmt_us(),
-                    self.host_staging.fmt_us(),
-                    self.staging_locks.fmt_us(),
-                    self.staging_setup.fmt_us(),
-                    self.staging_parallel.fmt_us(),
-                    self.staging_parents.fmt_us(),
-                    self.staging_steps.fmt_us(),
-                    self.sim_update.fmt_us(),
-                );
-                println!(
-                    "  gpu us min/avg/max  seam {} | scatter {} | mvp1 {} | raster1 {} | hiz {} | mvp2 {} | raster2 {} | blit {} | total {}",
-                    self.gpu_stages[0].fmt_us(),
-                    self.gpu_stages[1].fmt_us(),
-                    self.gpu_stages[2].fmt_us(),
-                    self.gpu_stages[3].fmt_us(),
-                    self.gpu_stages[4].fmt_us(),
-                    self.gpu_stages[5].fmt_us(),
-                    self.gpu_stages[6].fmt_us(),
-                    self.gpu_stages[7].fmt_us(),
-                    self.gpu_total.fmt_us(),
-                );
-                let per_slot = |accs: &[PhaseAcc; STAGING_SLOTS], f: fn(&PhaseAcc) -> String| {
-                    accs.iter()
-                        .enumerate()
-                        .map(|(i, a)| format!("slot{i} {}", f(a)))
-                        .collect::<Vec<_>>()
-                        .join(" | ")
-                };
-                println!(
-                    "  scatter by staging slot  {}",
-                    per_slot(&self.scatter_by_slot, PhaseAcc::fmt_us),
-                );
-                println!(
-                    "  dirty words by slot      {}",
-                    per_slot(&self.prepass_words_by_slot, |a| a.fmt_scaled(1.0)),
-                );
-                for (part, label) in ["trs", "spawn", "clears+vp", "signal"]
-                    .iter()
+        let elapsed = self.last_print.elapsed();
+        if elapsed >= FPS_WINDOW_TIME {
+            let fps = self.frame_count as f64 / elapsed.as_secs_f64();
+            println!(
+                "FPS: {:.0}  ({:.3} ms/frame)  [wait={} staging={}] | us min/avg/max  acquire {} | host_wait_compute {} | host_staging {} [locks {} | setup {} | parallel {} | parents {} | steps {}] | sim_update {}",
+                fps,
+                1000.0 / fps,
+                wait_mode,
+                staging_mode,
+                self.acquire.fmt_us(),
+                self.host_wait_compute.fmt_us(),
+                self.host_staging.fmt_us(),
+                self.staging_locks.fmt_us(),
+                self.staging_setup.fmt_us(),
+                self.staging_parallel.fmt_us(),
+                self.staging_parents.fmt_us(),
+                self.staging_steps.fmt_us(),
+                self.sim_update.fmt_us(),
+            );
+            println!(
+                "  gpu us min/avg/max  seam {} | scatter {} | mvp1 {} | raster1 {} | hiz {} | mvp2 {} | raster2 {} | blit {} | total {}",
+                self.gpu_stages[0].fmt_us(),
+                self.gpu_stages[1].fmt_us(),
+                self.gpu_stages[2].fmt_us(),
+                self.gpu_stages[3].fmt_us(),
+                self.gpu_stages[4].fmt_us(),
+                self.gpu_stages[5].fmt_us(),
+                self.gpu_stages[6].fmt_us(),
+                self.gpu_stages[7].fmt_us(),
+                self.gpu_total.fmt_us(),
+            );
+            let per_slot = |accs: &[PhaseAcc; STAGING_SLOTS], f: fn(&PhaseAcc) -> String| {
+                accs.iter()
                     .enumerate()
-                    .map(|(i, l)| (i, l))
-                {
-                    let accs: [PhaseAcc; STAGING_SLOTS] =
-                        std::array::from_fn(|s| self.scatter_parts_by_slot[s][part]);
-                    println!(
-                        "  {label:<10} by slot     {}",
-                        per_slot(&accs, PhaseAcc::fmt_us)
-                    );
-                }
-                if let Some(gpu) = &self.gpu {
-                    println!("{}", gpu.sample_line());
-                }
-                self.frame_count = 0;
-                self.last_print = Instant::now();
-                self.acquire = PhaseAcc::default();
-                self.host_wait_compute = PhaseAcc::default();
-                self.host_staging = PhaseAcc::default();
-                self.staging_locks = PhaseAcc::default();
-                self.staging_setup = PhaseAcc::default();
-                self.staging_parallel = PhaseAcc::default();
-                self.staging_parents = PhaseAcc::default();
-                self.staging_steps = PhaseAcc::default();
-                self.sim_update = PhaseAcc::default();
-                self.gpu_stages = [PhaseAcc::default(); 8];
-                self.gpu_total = PhaseAcc::default();
-                self.scatter_by_slot = [PhaseAcc::default(); STAGING_SLOTS];
-                self.scatter_parts_by_slot = [[PhaseAcc::default(); 4]; STAGING_SLOTS];
-                self.prepass_words_by_slot = [PhaseAcc::default(); STAGING_SLOTS];
+                    .map(|(i, a)| format!("slot{i} {}", f(a)))
+                    .collect::<Vec<_>>()
+                    .join(" | ")
+            };
+            println!(
+                "  scatter by staging slot  {}",
+                per_slot(&self.scatter_by_slot, PhaseAcc::fmt_us),
+            );
+            println!(
+                "  dirty words by slot      {}",
+                per_slot(&self.prepass_words_by_slot, |a| a.fmt_scaled(1.0)),
+            );
+            for (part, label) in ["trs", "spawn", "clears+vp", "signal"]
+                .iter()
+                .enumerate()
+                .map(|(i, l)| (i, l))
+            {
+                let accs: [PhaseAcc; STAGING_SLOTS] =
+                    std::array::from_fn(|s| self.scatter_parts_by_slot[s][part]);
+                println!(
+                    "  {label:<10} by slot     {}",
+                    per_slot(&accs, PhaseAcc::fmt_us)
+                );
             }
+            if let Some(gpu) = &self.gpu {
+                println!("{}", gpu.sample_line());
+            }
+            self.frame_count = 0;
+            self.last_print = Instant::now();
+            self.acquire = PhaseAcc::default();
+            self.host_wait_compute = PhaseAcc::default();
+            self.host_staging = PhaseAcc::default();
+            self.staging_locks = PhaseAcc::default();
+            self.staging_setup = PhaseAcc::default();
+            self.staging_parallel = PhaseAcc::default();
+            self.staging_parents = PhaseAcc::default();
+            self.staging_steps = PhaseAcc::default();
+            self.sim_update = PhaseAcc::default();
+            self.gpu_stages = [PhaseAcc::default(); 8];
+            self.gpu_total = PhaseAcc::default();
+            self.scatter_by_slot = [PhaseAcc::default(); STAGING_SLOTS];
+            self.scatter_parts_by_slot = [[PhaseAcc::default(); 4]; STAGING_SLOTS];
+            self.prepass_words_by_slot = [PhaseAcc::default(); STAGING_SLOTS];
         }
     }
 }

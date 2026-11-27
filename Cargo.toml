@@ -3,6 +3,7 @@ members = [
     "crates/engine-core",
     "crates/engine-derive",
     "crates/engine-render",
+    "crates/engine-physics",
     "crates/engine-editor-api",
     "crates/engine",
     "crates/editor",
@@ -50,6 +51,11 @@ opt-level = 3
 opt-level = 3
 [profile.dev.package.engine-core]
 opt-level = 3
+# A debug-built solver can't keep up with even a small stack of boxes.
+[profile.dev.package.rapier3d]
+opt-level = 3
+[profile.dev.package.parry3d]
+opt-level = 3
 
 [workspace.package]
 edition = "2024"
@@ -60,6 +66,7 @@ version = "0.1.0"
 engine-core       = { path = "crates/engine-core" }
 engine-derive     = { path = "crates/engine-derive" }
 engine-render     = { path = "crates/engine-render" }
+engine-physics    = { path = "crates/engine-physics" }
 engine-editor-api = { path = "crates/engine-editor-api" }
 engine            = { path = "crates/engine" }
 

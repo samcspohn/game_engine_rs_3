@@ -53,8 +53,8 @@ pub use engine_core::{
 };
 // Worlds are engine-owned and refcounted; reaching another one is an ordinary
 // capability, so this is here rather than in `engine-editor-api` (ADR-0011 §3).
-pub use engine_core::worlds;
 pub use engine_core::WorldHandle;
+pub use engine_core::worlds;
 
 /// Register a new, empty world.
 ///
@@ -64,6 +64,7 @@ pub use engine_core::WorldHandle;
 /// which is earlier than [`Window::new`], the other place that says it.
 pub fn new_world() -> WorldHandle {
     engine_render::register_builtin_components();
+    engine_physics::register_components();
     engine_core::new_world()
 }
 
@@ -73,10 +74,10 @@ pub fn new_world() -> WorldHandle {
 /// on this facade rather than on `engine-core` directly.
 #[doc(hidden)]
 pub use engine_core;
+pub use engine_core::ComponentType;
 pub use engine_core::reflect;
 pub use engine_core::resource::{self, Res, Resource};
 pub use engine_core::script;
-pub use engine_core::ComponentType;
 pub use engine_core::{AssetKind, AssetRef, Export, Exportable, PropertyInfo, Value, ValueKind};
 
 // Renderer + scene-frame API.
@@ -84,6 +85,9 @@ pub use engine_core::{AssetKind, AssetRef, Export, Exportable, PropertyInfo, Val
 // mints and drives one from its entity's pose. Owning a camera outright is
 // `engine-editor-api`'s (ADR-0011 §4).
 pub use engine_render::{CameraComponent, MeshRenderer, OrbitController, Window};
+
+// Rigid bodies and colliders. `ENGINE_PHYSICS` picks the backend.
+pub use engine_physics as physics;
 
 // Global per-frame input accumulator (keyboard + mouse), plus the winit
 // key/button types its API is keyed on.

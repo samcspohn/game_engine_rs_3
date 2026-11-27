@@ -1,0 +1,18 @@
+[package]
+name    = "engine-physics"
+version.workspace = true
+edition.workspace = true
+
+[features]
+default = ["rapier-parallel"]
+rapier = ["dep:rapier3d"]
+rapier-parallel = ["rapier", "rapier3d/parallel"]
+
+[dependencies]
+engine-core.workspace = true
+glam.workspace        = true
+parking_lot.workspace = true
+rapier3d              = { version = "0.36", optional = true }
+
+[dev-dependencies]
+clap.workspace = true
