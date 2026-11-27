@@ -16,6 +16,8 @@
 - physics: a collider on a child entity isn't merged into its parent's body
 - physics: no interpolation between fixed steps
 - physics: `rapier-parallel` runs on a rayon pool of its own, not the engine's
+- physics: `native` joins islands on one thread
+- physics: the `native` 10,000-box pile never sleeps, while rapier's sleeps after about 30 s
 
 ## Put off
 
@@ -29,5 +31,5 @@
 - a project that is only scenes has no stock player binary to package
 - no written Vulkan feature floor, and no clean failure below it
 - no asset cooking: no transcode, pre-bake or pack file
-- no PhysX or in-house physics backend yet, only the seam for one
+- no PhysX physics backend yet
 - no physics queries (raycasts), joints or collision events

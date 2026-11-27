@@ -6,33 +6,39 @@
 //! global-static pattern as `asset::global` and `input`, for the same
 //! reason: a component can reach a static but not `RenderContext`.
 
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::{Duration, Instant};
+
+use parking_lot::Mutex;
 
 static DT: AtomicU32 = AtomicU32::new(0);
 static FPS: AtomicU32 = AtomicU32::new(0);
 static SCREEN_W: AtomicU32 = AtomicU32::new(0);
 static SCREEN_H: AtomicU32 = AtomicU32::new(0);
 
-/// EMA weight for the published frame rate. At 12 000 FPS an instantaneous
-/// `1/dt` swings by thousands between consecutive frames, which is unusable
-/// in a readout; the smoothed value is what a human can actually read.
-/// [`dt`] stays raw for anything that needs the real measurement.
-const FPS_SMOOTHING: f32 = 0.05;
+/// When each recent frame started, reaching back just past `FPS_WINDOW`.
+static FRAMES: Mutex<VecDeque<Instant>> = Mutex::new(VecDeque::new());
+const FPS_WINDOW: Duration = Duration::from_secs(1);
 
 /// Publish this frame's measurements. Called once per frame by the renderer,
 /// before `worlds::sweep_all`, so a component's [`dt()`] agrees with the `dt` it
 /// was handed.
-pub(crate) fn publish(dt: f32, extent: [u32; 2]) {
+pub(crate) fn publish(frame_start: Instant, dt: f32, extent: [u32; 2]) {
     DT.store(dt.to_bits(), Ordering::Relaxed);
 
-    let instant = 1.0 / dt.max(1e-6);
-    let prev = f32::from_bits(FPS.load(Ordering::Relaxed));
-    let smoothed = if prev > 0.0 {
-        prev + (instant - prev) * FPS_SMOOTHING
+    let mut frames = FRAMES.lock();
+    frames.push_back(frame_start);
+    while frames.len() > 2 && frame_start - frames[1] >= FPS_WINDOW {
+        frames.pop_front();
+    }
+    let span = (frame_start - frames[0]).as_secs_f32();
+    let fps = if span > 0.0 {
+        (frames.len() - 1) as f32 / span
     } else {
-        instant
+        0.0
     };
-    FPS.store(smoothed.to_bits(), Ordering::Relaxed);
+    FPS.store(fps.to_bits(), Ordering::Relaxed);
 
     SCREEN_W.store(extent[0], Ordering::Relaxed);
     SCREEN_H.store(extent[1], Ordering::Relaxed);
@@ -43,7 +49,8 @@ pub fn dt() -> f32 {
     f32::from_bits(DT.load(Ordering::Relaxed))
 }
 
-/// Smoothed frame rate. See [`FPS_SMOOTHING`] for why this is not `1/dt()`.
+/// Frames per second over the last second of real time.
+/// Note: not `1/dt()`, because `dt` is clamped and one frame's rate is too noisy to read.
 pub fn fps() -> f32 {
     f32::from_bits(FPS.load(Ordering::Relaxed))
 }

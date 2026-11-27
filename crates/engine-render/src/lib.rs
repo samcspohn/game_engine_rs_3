@@ -1249,7 +1249,7 @@ impl ApplicationHandler for RenderApp {
             .map_or(0.0, |t| (frame_start - t).as_secs_f32())
             .min(0.1);
         self.last_frame_time = Some(frame_start);
-        stats::publish(dt, rcx.extent());
+        stats::publish(frame_start, dt, rcx.extent());
 
         // ── Input, before anything reads it ─────────────────────────────────
         dispatch_input(self.started.elapsed().as_secs_f64());

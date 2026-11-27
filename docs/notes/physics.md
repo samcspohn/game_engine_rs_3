@@ -2,7 +2,7 @@
 
 `engine-physics` puts rigid bodies behind a `PhysicsBackend` trait so rapier,
 an engine of our own and PhysX can run the same scene and be timed against
-each other. Rapier is the only backend built today.
+each other. Rapier and `native`, the engine's own, are built today.
 
 ## The pieces
 
@@ -67,7 +67,8 @@ yet.
 - `cargo run -r -p test-game -- --physics 1000` is the same scene on screen.
 
 `rapier-parallel` is on by default. `ENGINE_PHYSICS_THREADS=N` sizes rapier's
-thread pool, and it defaults to 16.
+thread pool, and it defaults to 32. It also caps how many engine pool
+threads `native` takes, as covered under Threads below.
 `ENGINE_PHYSICS_THREADS=1` runs as fast as the serial build. The bench builds
 serial with `--no-default-features --features rapier`.
 That pool is rapier's own, shared by every world, and separate from the
@@ -102,11 +103,86 @@ in-game trace once the 10,000 boxes have settled:
 | 32 | 7.2–8.1 ms | 1685 |
 | 64 | 7.6–9.1 ms | 1576 |
 
-16 is the default because it is within about 1 ms of 32 and leaves more cores
-for the engine on smaller machines.
+32 is the default because it was the fastest here. 64 gained nothing.
 
 Writing poses back to engine transforms costs about 1 ms a frame for 10,000
 moving bodies, and reading them out of rapier is under 0.1 ms of that.
+
+## The native backend
+
+`native` lives in `src/native/` and needs no dependency. It follows Box2D v3,
+moved to 3D.
+
+- **Broadphase.** Two bounding volume trees. One holds the awake bodies and
+  is rebuilt every step. The other holds fixed and sleeping bodies and is
+  rebuilt only when that set changes. A settled scene costs nothing to
+  query.
+- **Contacts.** Each shape pair has its own test. Box against box tries the
+  15 separating axes, then clips a face to up to 4 points or meets two edges
+  at one. Faces win near-ties so a resting box keeps the same contact from
+  step to step. A capsule against a box takes the closest points, and clips
+  to the face when it lies flat.
+- **Speculative contacts.** A point is kept while its gap is under 4 × slop
+  plus how far the two bodies can travel in one step. The solver lets the
+  gap close but never pass zero, so a fast box stops at a surface instead of
+  tunnelling into it.
+- **Solver.** Soft contacts over 4 substeps, each a solve with push-out and a
+  relax without it, then one restitution pass. Overlap of up to `SLOP`
+  (5 mm) is allowed at rest, which stops resting contacts flickering. Each
+  contact sinks by about that much, more under more weight.
+- **Warm starting.** Each step starts from last step's impulses. Points are
+  matched by their anchor in the first body's frame. Pairs are keyed by a
+  body serial rather than its slot, so a reused slot never inherits old
+  impulses.
+- **Sleep.** Islands are rebuilt every step by joining awake bodies that
+  touch. An island whose bodies have all been under 0.05 m/s for 0.5 s goes
+  to sleep and keeps its impulses for when it wakes. A body touching a
+  sleeper wakes its island. Removing a body or adding a fixed one wakes the
+  sleepers around it.
+
+### Threads
+
+`native` runs on the engine's own pool, not a pool of its own.
+
+- **Contacts.** Each thread takes a block of awake tree items, queries both
+  trees and builds the contacts. The blocks are joined in order, so the
+  contact list is the same on any number of threads.
+- **Solver.** Contacts are colored first, so that no two of one color share
+  a moving body. A color's contacts are then solved in parallel with no
+  locks. A fixed or kinematic end is never written, so many contacts can
+  share it. Contacts that don't fit in 64 colors run on one thread. The
+  order is fixed by the coloring, so results don't depend on the thread
+  count, and a test checks two runs match.
+- **The rest.** The tree build splits its two halves across threads, and
+  the warm-start cache is split into 64 shards that rebuild in parallel.
+  Joining islands is still on one thread.
+
+`ENGINE_PHYSICS_THREADS` caps how many pool threads one dispatch takes, and
+defaults to 32 as it does for rapier. A step makes about 200 dispatches, and
+each waits for every thread it took. Taking all 128 threads of the engine's
+pool meant one preempted thread often stalled a step for tens of ms. So
+threads take blocks from a shared counter instead of being given a fixed
+share.
+
+In the game, once 10,000 boxes have settled:
+
+| Backend | Step | Lowest FPS reading |
+|---|---|---|
+| `native`, 16 threads | 17.4 ms | 14 |
+| `native`, 32 threads | 12.2 ms | 744 |
+| `native`, 64 threads | 10.7 ms | 1055 |
+| `native`, 96 threads | 11.2 ms | 824 |
+| `native`, 128 threads | 15–63 ms | 2 |
+| `rapier`, 32 threads | 6.6 ms | 2102 |
+
+The bench isn't confined to one socket the way the engine is, and memory
+shared across the two sockets made it scale badly. Run it under `numactl
+--cpunodebind=0 --membind=0` to compare. There, 10,000 boxes take 51 ms on
+one thread, 11.4 ms on 8 and 7.4 ms on 64.
+
+Rapier's pile falls asleep after about 30 s in the game. The native pile
+doesn't. By step 800, about 300 of its boxes are still sliding and tumbling
+at the edges of one connected pile, and that keeps the whole island awake.
 
 ## Adding a backend
 

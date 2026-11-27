@@ -22,7 +22,7 @@ crates/
 │   └── util/             # Internal containers (Avail, Storage, SegStorage, Container)
 ├── engine-derive/        # Proc macros. Just #[derive(Export)] today.
 ├── engine-render/        # Vulkan renderer and windowing (vulkano + winit).
-├── engine-physics/       # Rigid bodies behind a swappable backend (rapier today).
+├── engine-physics/       # Rigid bodies behind a swappable backend (rapier, native).
 ├── engine-editor-api/    # Editor-only engine APIs. Not on the game's dep path.
 ├── engine/               # Umbrella crate. Public game-facing API surface.
 ├── editor/               # Editor application. chrome.rs is the shell, one file per panel.
@@ -207,8 +207,9 @@ see [gpu-driven rendering](docs/notes/gpu-driven-rendering.md).
 
 `RigidBody` and `BoxCollider` / `SphereCollider` / `CapsuleCollider` are
 components, stepped by a per-world `Physics` system through a batch-shaped
-`PhysicsBackend` trait. `ENGINE_PHYSICS` picks the engine, and
-`--example bench` times every registered one on the same scene. See
+`PhysicsBackend` trait. `ENGINE_PHYSICS` picks rapier (the default) or
+`native`, the engine's own solver, and `--example bench` times every
+registered one on the same scene. See
 [physics](docs/notes/physics.md).
 
 ## engine-render

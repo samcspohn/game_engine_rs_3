@@ -76,6 +76,10 @@ const BUILTIN: &[Backend] = &[
         name: "rapier",
         make: crate::rapier::make,
     },
+    Backend {
+        name: "native",
+        make: crate::native::make,
+    },
 ];
 
 static REGISTERED: Mutex<Vec<Backend>> = Mutex::new(Vec::new());

@@ -5,6 +5,7 @@
 use std::time::{Duration, Instant};
 
 use clap::Parser;
+use engine_core::util::parallel::{BackendKind, global};
 use engine_physics::{BodyDesc, BodyKind, PhysicsBackend, STEP, Shape, ShapeDesc, backends};
 use glam::{Quat, Vec3};
 
@@ -60,6 +61,15 @@ fn ms(d: Duration) -> f64 {
 
 fn main() {
     let args = Args::parse();
+    // Note: counts the calling thread, as `ENGINE_NUM_THREADS` does in the engine.
+    let threads = match std::env::var("ENGINE_NUM_THREADS") {
+        Ok(n) => n
+            .parse()
+            .expect("ENGINE_NUM_THREADS must be a positive integer"),
+        Err(_) => std::thread::available_parallelism().map_or(1, |n| n.get()),
+    };
+    global::init(BackendKind::from_env(), threads.max(2) - 1);
+    println!("engine pool: {} threads", global::num_threads());
     println!(
         "{} bodies, {} steps of {:.4} s",
         args.bodies, args.steps, STEP
