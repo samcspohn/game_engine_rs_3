@@ -59,8 +59,8 @@ pub trait PhysicsBackend: Send {
     fn remove(&mut self, key: u32);
     fn set_kinematic_pose(&mut self, key: u32, position: Vec3, rotation: Quat);
     fn step(&mut self, dt: f32);
-    /// Calls `f` for each dynamic body the last step may have moved.
-    fn moved(&self, f: &mut dyn FnMut(u32, Vec3, Quat));
+    /// Fills `out` with the key and pose of each dynamic body the last step may have moved.
+    fn moved(&self, out: &mut Vec<(u32, Vec3, Quat)>);
     fn len(&self) -> usize;
 }
 
@@ -79,6 +79,10 @@ const BUILTIN: &[Backend] = &[
     Backend {
         name: "native",
         make: crate::native::make,
+    },
+    Backend {
+        name: "avbd",
+        make: crate::native::make_avbd,
     },
 ];
 
@@ -102,16 +106,14 @@ pub fn find(name: &str) -> Option<Backend> {
     backends().into_iter().find(|b| b.name == name)
 }
 
-/// The backend set by `ENGINE_PHYSICS`, or the default if it is unset or unknown.
+/// The backend set by `ENGINE_PHYSICS`, or the default if it is unset.
+/// Note: an unknown name panics rather than running some other backend.
 pub fn selected() -> Option<Backend> {
     let all = backends();
     let Ok(want) = std::env::var("ENGINE_PHYSICS") else {
         return all.first().copied();
     };
     let found = all.iter().find(|b| b.name == want).copied();
-    if found.is_none() {
-        let names: Vec<_> = all.iter().map(|b| b.name).collect();
-        eprintln!("ENGINE_PHYSICS={want} is not one of {names:?}, using the default");
-    }
-    found.or(all.first().copied())
+    let names: Vec<_> = all.iter().map(|b| b.name).collect();
+    Some(found.unwrap_or_else(|| panic!("ENGINE_PHYSICS={want} is not one of {names:?}")))
 }

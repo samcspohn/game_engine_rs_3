@@ -104,16 +104,17 @@ impl PhysicsBackend for Rapier {
         self.world.step();
     }
 
-    fn moved(&self, f: &mut dyn FnMut(u32, Vec3, Quat)) {
+    fn moved(&self, out: &mut Vec<(u32, Vec3, Quat)>) {
+        out.clear();
         for (_, rb) in self.world.active_bodies() {
             if rb.is_dynamic() {
                 let p = rb.position();
                 let t = Vec3::from_array(p.translation.to_array());
-                f(
+                out.push((
                     rb.user_data as u32,
                     t,
                     Quat::from_array(p.rotation.to_array()),
-                );
+                ));
             }
         }
     }

@@ -41,8 +41,8 @@ inside it.
 | `engine-core::worlds` | [engine-core/worlds.md](engine-core/worlds.md) | 167 | `WorldHandle` |
 | `engine-derive` | [engine-derive.md](engine-derive.md) | 154 | — |
 | `engine-editor-api` | [engine-editor-api.md](engine-editor-api.md) | 127 | — |
-| `engine-physics::native` | [engine-physics/native.md](engine-physics/native.md) | 346 | — |
-| `engine-physics` | [engine-physics.md](engine-physics.md) | 547 | `Backend`, `BodyDesc`, `BodyKind`, `BoxCollider`, `CapsuleCollider`, `Physics`, `PhysicsBackend`, `RigidBody`, `Shape`, `ShapeDesc`, `SphereCollider`, `Surface` |
+| `engine-physics::native` | [engine-physics/native.md](engine-physics/native.md) | 317 | — |
+| `engine-physics` | [engine-physics.md](engine-physics.md) | 629 | `Backend`, `BodyDesc`, `BodyKind`, `BoxCollider`, `CapsuleCollider`, `Physics`, `PhysicsBackend`, `RigidBody`, `Shape`, `ShapeDesc`, `SphereCollider`, `Surface` |
 | `engine-render::assets` | [engine-render/assets.md](engine-render/assets.md) | 574 | `GpuMaterial`, `GpuMaterialStore`, `GpuMeshStore`, `GpuTextureStore`, `MeshTableEntry` |
 | `engine-render::ui` | [engine-render/ui/index.md](engine-render/ui/index.md) | 1089 | `BarMenu`, `Button`, `ButtonStyle`, `Checkbox`, `CheckboxStyle`, `DockSpace`, `DockStyle`, `Drag`, `DragNode`, `DragPanel`, `DropMark`, `Dropped`, `Event`, `Events`, +48 more |
 | `engine-render::camera` | [engine-render/camera.md](engine-render/camera.md) | 1260 | `CameraHandle`, `CameraResolution`, `CameraSceneResources`, `CameraState`, `DrawPlan`, `RenderCamera`, `WorldSource` |

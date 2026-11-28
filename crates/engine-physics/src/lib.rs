@@ -6,6 +6,7 @@
 pub mod backend;
 mod components;
 mod native;
+mod par;
 #[cfg(feature = "rapier")]
 mod rapier;
 mod system;

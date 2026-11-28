@@ -88,13 +88,14 @@ fn main() {
         let insert = t.elapsed();
         let mut steps = Vec::with_capacity(args.steps as usize);
         let mut moved = Duration::ZERO;
-        let mut sink = 0.0;
+        let (mut sink, mut poses) = (0.0, Vec::new());
         for _ in 0..args.steps {
             let t = Instant::now();
             b.step(STEP);
             steps.push(t.elapsed());
             let t = Instant::now();
-            b.moved(&mut |_, p, _| sink += p.y);
+            b.moved(&mut poses);
+            sink += poses.iter().map(|p| p.1.y).sum::<f32>();
             moved += t.elapsed();
         }
         std::hint::black_box(sink);

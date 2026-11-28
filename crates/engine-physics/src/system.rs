@@ -4,12 +4,12 @@ use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
 use engine_core::transform::TransformHierarchy;
-use engine_core::util::parallel;
 use engine_core::{Entity, System, World};
 use glam::{Quat, Vec3};
 
 use crate::backend::{self, BodyDesc, BodyKind, PhysicsBackend, ShapeDesc};
 use crate::components::{BoxCollider, CapsuleCollider, Collider, RigidBody, SphereCollider};
+use crate::par;
 
 pub const STEP: f32 = 1.0 / 60.0;
 /// Note: time past this many steps is dropped, so a slow frame can't make physics fall further behind.
@@ -21,9 +21,9 @@ pub struct Physics {
     backend: Box<dyn PhysicsBackend>,
     kinematic: BTreeSet<u32>,
     pending: f32,
-    /// The last step's moved poses, then the same grouped by write-back task.
+    /// Note: while a step costs more than the time it covers, catching up only makes the next frame later.
+    slow: bool,
     poses: Vec<(u32, Vec3, Quat)>,
-    by_task: Vec<(u32, Vec3, Quat)>,
     trace: Option<Trace>,
 }
 
@@ -44,8 +44,8 @@ impl Physics {
             backend: (backend.make)(),
             kinematic: BTreeSet::new(),
             pending: 0.0,
+            slow: false,
             poses: Vec::new(),
-            by_task: Vec::new(),
             trace,
         }
     }
@@ -156,55 +156,25 @@ fn write_global(
     g.set_rotation(rotation);
 }
 
-/// Writes poses with the same split of slots as the engine's component sweep,
-/// so each one lands on the thread that already holds that entity in cache.
-fn write_back(
-    h: &TransformHierarchy,
-    poses: &[(u32, Vec3, Quat)],
-    by_task: &mut Vec<(u32, Vec3, Quat)>,
-) {
-    if poses.is_empty() {
-        return;
-    }
-    let layout = parallel::bitmap_task_layout(h.len().div_ceil(32));
-    let per = layout.entities_per_task();
-    // A counting sort by task, which is all the order the split needs.
-    let mut start = vec![0usize; layout.n_tasks + 1];
-    for p in poses {
-        start[p.0 as usize / per + 1] += 1;
-    }
-    for t in 0..layout.n_tasks {
-        start[t + 1] += start[t];
-    }
-    let mut next = start.clone();
-    by_task.clear();
-    by_task.resize(poses.len(), (0, Vec3::ZERO, Quat::IDENTITY));
-    for &p in poses {
-        let t = p.0 as usize / per;
-        by_task[next[t]] = p;
-        next[t] += 1;
-    }
-    let by_task = &*by_task;
-    let body = |tasks: std::ops::Range<usize>| {
+fn write_back(h: &TransformHierarchy, poses: &[(u32, Vec3, Quat)]) {
+    par::split(poses.len(), WRITES, |r| {
         // Every body of one parent would otherwise queue on that parent's lock.
         let mut parent = None;
-        for &(k, p, r) in &by_task[start[tasks.start]..start[tasks.end]] {
-            write_global(h, k, p, r, &mut parent);
+        for &(k, p, q) in &poses[r] {
+            write_global(h, k, p, q, &mut parent);
         }
-    };
-    // Note: a dispatch over every task of a big world costs more than a few poses.
-    if poses.len() < PARALLEL_WRITE_BACK {
-        body(0..layout.n_tasks);
-    } else {
-        parallel::global::parallel_for(0..layout.n_tasks, body);
-    }
+    });
 }
 
-const PARALLEL_WRITE_BACK: usize = 1024;
+const WRITES: par::Work = par::Work {
+    grain: 256,
+    per_thread: 2048,
+};
 
 impl System for Physics {
     fn step(&mut self, world: &World, dt: f32) {
-        self.pending = (self.pending + dt).min(STEP * MAX_STEPS);
+        let most = if self.slow { 1.0 } else { MAX_STEPS };
+        self.pending = (self.pending + dt).min(STEP * most);
         if self.pending < STEP {
             return;
         }
@@ -224,10 +194,9 @@ impl System for Physics {
             steps += 1;
         }
         let stepped = Instant::now();
-        let poses = &mut self.poses;
-        poses.clear();
-        self.backend.moved(&mut |k, p, r| poses.push((k, p, r)));
-        write_back(h, poses, &mut self.by_task);
+        self.slow = stepped - start > Duration::from_secs_f32(STEP * steps as f32);
+        self.backend.moved(&mut self.poses);
+        write_back(h, &self.poses);
         if let Some(trace) = &mut self.trace {
             trace.record(self.name, self.backend.len(), steps, start, stepped);
         }
@@ -246,8 +215,9 @@ impl Trace {
         }
         let per = |d: Duration, n: u32| d.as_secs_f64() * 1e3 / n as f64;
         let (step, write) = (per(self.step, self.steps), per(self.write, self.frames));
+        let steps = self.steps as f64 / self.frames as f64;
         println!(
-            "physics[{name}] {bodies} bodies: step {step:.3} ms, write-back {write:.3} ms/frame"
+            "physics[{name}] {bodies} bodies: step {step:.3} ms x {steps:.2}/frame, write-back {write:.3} ms/frame"
         );
         *self = Trace::default();
     }

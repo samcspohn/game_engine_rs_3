@@ -2,7 +2,8 @@
 
 `engine-physics` puts rigid bodies behind a `PhysicsBackend` trait so rapier,
 an engine of our own and PhysX can run the same scene and be timed against
-each other. Rapier and `native`, the engine's own, are built today.
+each other. Rapier, `native` (the engine's own) and `avbd` (`native` with
+another solver) are built today.
 
 ## The pieces
 
@@ -16,8 +17,8 @@ each other. Rapier and `native`, the engine's own, are built today.
   `update` ([frame-loop](frame-loop.md#adding-a-step)).
 - **The backend list** in `backend.rs`. Built-in engines come first, then any
   a crate adds with `physics::register(name, make)`. `ENGINE_PHYSICS=<name>`
-  picks one for every world made after it is read. An unknown name prints
-  the list and uses the first.
+  picks one for every world made after it is read. An unknown name panics
+  with the list. It never runs some other backend in its place.
 
 ## Why the trait is batch-shaped
 
@@ -52,8 +53,11 @@ the shape sizes. They come back as a local pose when the entity has a parent.
 
 The backend steps at a fixed `STEP` of 1/60 s, as many times as the frame's
 `dt` covers, and at most 4 per frame. A frame slower than that loses
-simulated time rather than spiralling. Nothing interpolates between steps
-yet.
+simulated time rather than spiralling. While one step takes longer than the
+1/60 s it covers, catching up can never succeed, so the world takes one step
+per frame and runs in slow motion. Before that, an 80,000-body pile ran all 4
+steps every frame, at 3 fps on rapier and 7 fps on `avbd`. Nothing
+interpolates between steps yet.
 
 ## Comparing backends
 
@@ -62,8 +66,8 @@ yet.
   insert time, then the mean, p50, p95 and max step, and the `moved`
   write-back cost. It drives the trait directly, with no world, so the input
   is identical for every engine.
-- `ENGINE_PHYSICS_TRACE=1` prints the step and write-back time per world
-  every 2 s in a running game.
+- `ENGINE_PHYSICS_TRACE=1` prints the step time, steps per frame and
+  write-back time per world every 2 s in a running game.
 - `cargo run -r -p test-game -- --physics 1000` is the same scene on screen.
 
 `rapier-parallel` is on by default. `ENGINE_PHYSICS_THREADS=N` sizes rapier's
@@ -116,7 +120,10 @@ moved to 3D.
 - **Broadphase.** Two bounding volume trees. One holds the awake bodies and
   is rebuilt every step. The other holds fixed and sleeping bodies and is
   rebuilt only when that set changes. A settled scene costs nothing to
-  query.
+  query. A big tree is first sorted along a Z-order curve, then split at the
+  middle, so its top levels take no pass over the boxes. The awake tree is
+  queried against itself only for items after the one asking, so each pair
+  is found once.
 - **Contacts.** Each shape pair has its own test. Box against box tries the
   15 separating axes, then clips a face to up to 4 points or meets two edges
   at one. Faces win near-ties so a resting box keeps the same contact from
@@ -133,7 +140,10 @@ moved to 3D.
 - **Warm starting.** Each step starts from last step's impulses. Points are
   matched by their anchor in the first body's frame. Pairs are keyed by a
   body serial rather than its slot, so a reused slot never inherits old
-  impulses.
+  impulses. Last step's contacts are kept in the order they were found, with
+  the start of each tree leaf's run. A lookup scans the runs of the pair's
+  two leaves, which are short and still in cache. Islands that just woke go
+  in a small hash map instead.
 - **Sleep.** Islands are rebuilt every step by joining awake bodies that
   touch. An island whose bodies have all been under 0.05 m/s for 0.5 s goes
   to sleep and keeps its impulses for when it wakes. A body touching a
@@ -155,11 +165,14 @@ and steals only once it runs out ([thread-pool](thread-pool.md#split)).
   share it. Contacts that don't fit in 64 colors run on one thread. The
   order is fixed by the coloring, so results don't depend on the thread
   count, and a test checks two runs match.
-- **The rest.** The tree build splits its two halves across threads, and
-  the warm-start cache is split into 64 shards that rebuild in parallel.
+- **The rest.** The curve sort is a parallel radix sort, and the tree build
+  splits its two halves across threads. The awake list is kept in last
+  step's tree order, so each thread touches the bodies it had last step.
   Islands are joined with a lock-free union-find that always links the
   larger root under the smaller. So each island's root is its smallest
-  body, on any number of threads. Coloring is still on one thread.
+  body, on any number of threads. A big island shares one slot for its
+  sleep time, so a thread reads it before writing and skips a write that
+  wouldn't lower it. Coloring is still on one thread.
 
 The solver numbers its bodies in the awake tree's order, and contacts come
 out of the tree in that order too. So share `k` of every color and share
@@ -192,9 +205,8 @@ pile, and adding threads past 32 barely helps, for two reasons.
 - **Memory.** A constraint is about 900 bytes, because it always holds 4
   points of 3 rows each. At 80,000 bodies that is about 160 MB, read 13
   times a step. The solver passes stop speeding up at about 32 threads.
-- **One-thread phases.** Coloring, the top splits of the tree build, the
-  awake list and the island assignment still run on one thread. At 80,000
-  bodies they are about 7 ms of a 52 ms step.
+- **One-thread phases.** Coloring and the island assignment still run on
+  one thread.
 
 Three fixes found while testing scaling. Each step used to unmap the
 constraint buffer and fault it back in, about 5 ms at 40,000 bodies, so the
@@ -202,13 +214,41 @@ constraints and contacts now keep their buffers between steps. Joining
 islands on one thread took 3 ms at 40,000 bodies. And the wake scan and
 the moved list are parallel now.
 
-The write-back to engine transforms runs in parallel too. It uses the same
-split of slots as the engine's component sweep, so each pose is written by
-the thread that sweeps that entity. Each task reads a parent's global pose
-once, because every box under one parent would otherwise queue on that
-parent's lock. It runs every frame, so with no moved bodies it
-returns at once, and under 1,024 poses it stays on one thread. A dispatch
-over every task of a 1M-entity world cost the frame more than that.
+The table above predates the shared-phase work below. At 80,000 bodies on
+128 threads those phases took this long per step:
+
+| Phase | Before | After |
+|---|---|---|
+| Awake tree build | 3.1 ms | 1.9 ms |
+| Rest tree build | 0.3–0.9 ms | 0.25 ms |
+| Pair finding and contacts | 8.9 ms | 6.4 ms |
+| Sleep | 4.2 ms | 1.9 ms |
+| Warm-start rebuild | 3.0 ms | 0.6 ms |
+| Awake list and boxes | 2.5 ms | 0.85 ms |
+
+- **Sleep.** Every body of a big island did an atomic `fetch_min` on one
+  slot, so the cores fought over that cache line.
+- **Warm start.** The old cache was 64 hash maps that pointed into the
+  contact list. Its keys hashed poorly in the low bits, and each lookup was
+  a random read of a 260-byte contact.
+- **Curve order.** The solver numbers bodies in tree order, so the curve
+  sort also cut `avbd`'s solve from 30 to 22 ms.
+- **Tried and dropped.** Walking the awake tree against itself in pairs of
+  nodes found the same pairs but was no faster overall. Leaves of 8 or 16
+  boxes cut node visits but not time. A parallel tree-order pass matched
+  the serial one.
+
+The write-back to engine transforms uses the same capped dispatch as the
+solver, with one thread per 2,048 poses, and `native` gathers the poses in
+parallel too. Each thread reads a parent's global pose once, because every
+box under one parent would otherwise queue on that parent's lock. With no
+moved bodies it returns at once, and under 2,048 poses it stays on the
+calling thread.
+
+It used to dispatch over every pool thread, with poses grouped by the
+engine's component-sweep split. Spread over both sockets, a pose then cost
+1–2 µs, so 80,000 boxes took 9–11 ms a frame. Now they take 0.7 ms, and
+10,000 boxes take 0.36 ms instead of 0.58, without the grouping.
 
 In the game, once 10,000 boxes have settled:
 
@@ -249,6 +289,63 @@ the last quarter of the steps, once the pile has landed and contacts peak.
 Rapier's pile falls asleep after about 30 s in the game. The native pile
 doesn't. By step 800, about 300 of its boxes are still sliding and tumbling
 at the edges of one connected pile, and that keeps the whole island awake.
+
+## The avbd backend
+
+`avbd` is `native` with its solver swapped for augmented vertex block descent
+(Giles, Diaz and Yuksel, SIGGRAPH 2025). The trees, contacts, warm-start
+cache and sleep are shared, and only `native/avbd.rs` differs. It takes one
+step per frame with 6 iterations and no substeps.
+
+- **Bodies, not contacts.** Each iteration gives every moving body one
+  Newton step on its own position and turn, with its neighbours held still.
+  The body adds up a 6×6 system from its inertia and its contacts, and
+  solves it as a 3×3 block and its complement.
+- **Forces that grow.** After each iteration every contact sets its force
+  to stiffness × error + last force, clamped so the normal only pushes and
+  friction stays in its cone. Its stiffness grows while the error is large.
+  So a contact ends up hard without ever being a stiff spring.
+- **Linear errors.** A contact's error is linearized once at the start of
+  the step, so iterations don't rerun the collision test.
+- **An open contact** adds only the stiffness that cancels its force, as in
+  the paper's equation 14. Leaving it out let a resting body fall freely in
+  every other iteration, and a capsule sank through the ground.
+- **Coloring.** Bodies are colored so no two of one color touch, and a color
+  is solved in parallel with no locks. Each round, a body takes the lowest
+  color its higher-ranked neighbours don't have, until nothing changes. The
+  rank is a hash of the body's serial, and each step starts from last step's
+  colors. That cut coloring from 12 rounds to about 2 and from 16% of the
+  step to 1.5%. Lists are sorted, so results don't depend on the thread
+  count.
+- **Memory.** A contact point is 60 bytes, against about 226 in `native`.
+
+The paper's settings, with two changes found on a 20-box stack and a
+1,000-box pile:
+
+| | Value | Why |
+|---|---|---|
+| α | 0.95 | 0.99 eased overlap out too slowly and the stack's bottom box sank |
+| γ | 0.999 | 0.99 lost 5% of every contact's force a step, so a box sank 5 cm |
+| β | 10⁴ per m | the reference demo's value. The paper's 10 is for its own units |
+| iterations | 6 | at 4 the 20-box stack leaned 24 cm, at 6 and 8 it stood straight |
+
+A carried-over force is still scaled by αγ as the paper says. Scaling it by
+γ alone toppled the stack.
+
+On that stack `native` topples, and its top box lands 14.5 m away. `avbd`
+stands, sinking about 7 mm per contact. Settled pile times in the bench, on
+one node:
+
+| Bodies | `native` | `avbd` | rapier |
+|---|---|---|---|
+| 10,000 | 7.7 ms | 6.7 ms | 10.8 ms |
+| 20,000 | 12.7 ms | 11.0 ms | 23.7 ms |
+| 40,000 | 25.9 ms | 20.3 ms | 41.0 ms |
+| 80,000 | 45.1 ms | 35.0 ms | 91.1 ms |
+
+At 80,000 bodies `native` solves in about 31 ms and `avbd` in about 22 ms,
+and the shared phases take about 13 ms. In the game at 10,000 boxes the
+step is 6.6 ms against `native`'s 7.5 ms.
 
 ## Adding a backend
 

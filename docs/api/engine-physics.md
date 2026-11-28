@@ -57,6 +57,17 @@ pub use system::{Physics, STEP};
 pub fn register_components()
 ```
 
+### crates/engine-physics/src/par.rs
+
+```rust
+impl Shared<'a, T>
+  pub fn new(s: &'a mut [T]) -> Self
+  pub unsafe fn get(&self, i: usize) -> &mut T
+  pub unsafe fn slice(&self, r: Range<usize>) -> &mut [T]
+  pub unsafe fn read(&self, i: usize) -> T where T: Copy,
+  pub unsafe fn write(&self, i: usize, v: T)
+```
+
 ### crates/engine-physics/src/rapier.rs
 
 ```rust
@@ -72,5 +83,6 @@ impl Physics
   pub fn new(backend: backend::Backend) -> Self
   pub fn backend_name(&self) -> &'static str
 impl System for Physics
+impl Physics
 impl Trace
 ```

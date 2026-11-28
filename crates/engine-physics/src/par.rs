@@ -1,4 +1,4 @@
-//! Spreads the backend's loops over the engine's thread pool.
+//! Spreads physics loops over the engine's thread pool.
 
 use std::marker::PhantomData;
 use std::ops::Range;
@@ -181,6 +181,13 @@ impl<'a, T> Shared<'a, T> {
     pub unsafe fn get(&self, i: usize) -> &mut T {
         assert!(i < self.len);
         unsafe { &mut *self.ptr.add(i) }
+    }
+
+    /// SAFETY: no other thread uses any index in `r` while the slice lives.
+    #[allow(clippy::mut_from_ref)]
+    pub unsafe fn slice(&self, r: Range<usize>) -> &mut [T] {
+        assert!(r.start <= r.end && r.end <= self.len);
+        unsafe { std::slice::from_raw_parts_mut(self.ptr.add(r.start), r.len()) }
     }
 
     /// SAFETY: no other thread writes index `i` at the same time.

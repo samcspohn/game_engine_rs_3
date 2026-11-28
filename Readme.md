@@ -207,8 +207,9 @@ see [gpu-driven rendering](docs/notes/gpu-driven-rendering.md).
 
 `RigidBody` and `BoxCollider` / `SphereCollider` / `CapsuleCollider` are
 components, stepped by a per-world `Physics` system through a batch-shaped
-`PhysicsBackend` trait. `ENGINE_PHYSICS` picks rapier (the default) or
-`native`, the engine's own solver, and `--example bench` times every
+`PhysicsBackend` trait. `ENGINE_PHYSICS` picks rapier (the default),
+`native`, the engine's own Box2D-style solver, or `avbd`, the same backend
+with an augmented vertex block descent solver. `--example bench` times every
 registered one on the same scene. See
 [physics](docs/notes/physics.md).
 

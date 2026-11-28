@@ -3,9 +3,10 @@
 //! Each step finds contacts for the awake bodies, solves them, and puts
 //! islands that have come to rest to sleep. See docs/notes/physics.md.
 
+mod avbd;
 mod bvh;
 mod collide;
-mod par;
+use crate::par;
 mod shape;
 mod solver;
 
@@ -21,6 +22,8 @@ use collide::Placed;
 use shape::Collider;
 
 const NONE: u32 = u32::MAX;
+/// Marks a kinematic body with a target in the awake list, until the target is taken.
+const AIMED: u32 = 1 << 31;
 /// Overlap allowed at rest, which keeps resting contacts from flickering.
 const SLOP: f32 = 0.005;
 /// Contacts are made this far apart, so a body stops at a surface instead of passing into it.
@@ -31,6 +34,10 @@ const TIME_TO_SLEEP: f32 = 0.5;
 
 pub(crate) fn make() -> Box<dyn PhysicsBackend> {
     Box::<Native>::default()
+}
+
+pub(crate) fn make_avbd() -> Box<dyn PhysicsBackend> {
+    Box::new(Native::avbd())
 }
 
 struct Body {
@@ -52,6 +59,8 @@ struct Body {
     sleep_time: f32,
     /// The sleeping island it belongs to, when asleep.
     island: u32,
+    /// Its color in `avbd`'s last step, where the next coloring starts.
+    color: u32,
     target: Option<(Vec3, Quat)>,
 }
 
@@ -82,10 +91,14 @@ struct ContactPoint {
     local: Vec3,
     normal_impulse: f32,
     tangent_impulse: Vec3,
+    /// The normal's and friction's stiffness, kept only by `avbd`.
+    penalty: [f32; 2],
 }
 
 struct Contact {
     key: u128,
+    /// The tree leaf whose query found it.
+    finder: u32,
     a: u32,
     b: u32,
     normal: Vec3,
@@ -101,6 +114,7 @@ struct Warm {
     local: [Vec3; 4],
     normal: [f32; 4],
     tangent: [Vec3; 4],
+    penalty: [[f32; 2]; 4],
     count: usize,
 }
 
@@ -111,8 +125,8 @@ impl Warm {
             ..Warm::default()
         };
         for (i, p) in c.points[..c.count].iter().enumerate() {
-            (w.local[i], w.normal[i], w.tangent[i]) =
-                (p.local, p.normal_impulse, p.tangent_impulse);
+            (w.local[i], w.normal[i], w.tangent[i], w.penalty[i]) =
+                (p.local, p.normal_impulse, p.tangent_impulse, p.penalty);
         }
         w
     }
@@ -140,69 +154,62 @@ impl Hasher for Fx {
         self.write_u64(n as u64);
         self.write_u64((n >> 64) as u64);
     }
+    /// Note: a product's low bits see only the input's low bits, so the mixed high bits are rotated down.
     fn finish(&self) -> u64 {
-        self.0
+        self.0.rotate_left(26)
     }
 }
 
 type WarmMap = HashMap<u128, Warm, BuildHasherDefault<Fx>>;
-const SHARDS: usize = 64;
 
-/// Last step's impulses by contact key, split in shards so they rebuild in parallel.
-struct WarmCache(Vec<WarmMap>);
-
-impl Default for WarmCache {
-    fn default() -> Self {
-        Self((0..SHARDS).map(|_| WarmMap::default()).collect())
-    }
-}
-
-/// Note: a different mix from `Fx`, so each shard's map still spreads its keys.
-fn shard(key: u128) -> usize {
-    let k = key as u64 ^ (key >> 64) as u64;
-    (k.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 58) as usize
+/// Last step's contacts, and the run of them each tree leaf found.
+/// Note: contacts come out in nearly the same order every step, so a lookup reads near the last one.
+#[derive(Default)]
+struct WarmCache {
+    last: Vec<Contact>,
+    /// By leaf, the start and length of its run in `last`.
+    runs: Vec<(u32, u32)>,
+    /// Impulses of islands that woke since the last rebuild.
+    woken: WarmMap,
 }
 
 impl WarmCache {
-    fn get(&self, key: u128) -> Option<&Warm> {
-        self.0[shard(key)].get(&key)
+    /// Looks in the runs of both leaves, because the other one may have found the pair last step.
+    fn get(&self, key: u128, finder: u32, other: u32) -> Option<Warm> {
+        for leaf in [finder, other] {
+            let Some(&(start, len)) = self.runs.get(leaf as usize) else {
+                continue;
+            };
+            let run = &self.last[start as usize..(start + len) as usize];
+            if let Some(c) = run.iter().find(|c| c.key == key) {
+                return Some(Warm::of(c));
+            }
+        }
+        self.woken.get(&key).copied()
     }
 
     fn insert(&mut self, key: u128, w: Warm) {
-        self.0[shard(key)].insert(key, w);
+        self.woken.insert(key, w);
     }
 
-    /// Keeps the contacts that stayed awake, which `island` marks with `NONE`.
-    fn rebuild(&mut self, contacts: &[Contact], island: &[u32]) {
-        let of = par::fill(
-            contacts.len(),
-            par::Work {
-                grain: 1024,
-                per_thread: 4096,
-            },
-            |i| match island[i] {
-                NONE => shard(contacts[i].key) as u8,
-                _ => u8::MAX,
-            },
-        );
-        let maps = par::Shared::new(&mut self.0);
-        let per_thread = if contacts.len() < 4096 { SHARDS } else { 1 };
-        par::split(
-            SHARDS,
-            par::Work {
-                grain: 1,
-                per_thread,
-            },
-            |r| {
-                for s in r {
-                    // SAFETY: the pool hands out each shard once.
-                    let map = unsafe { maps.get(s) };
-                    map.clear();
-                    let mine = contacts.iter().zip(&of).filter(|(_, o)| **o as usize == s);
-                    map.extend(mine.map(|(c, _)| (c.key, Warm::of(c))));
-                }
-            },
-        );
+    /// Returns the step before last's contacts, to reuse their allocation.
+    /// Note: contacts that went to sleep stay too, because their leaves aren't queried until they wake.
+    fn rebuild(&mut self, contacts: Vec<Contact>, leaves: usize) -> Vec<Contact> {
+        par::fill_into(&mut self.runs, leaves, par::BODIES, |_| (0, 0));
+        let runs = par::Shared::new(&mut self.runs);
+        par::split(contacts.len(), par::BODIES, |r| {
+            let finder = |i: usize| contacts[i].finder;
+            for i in r.filter(|&i| i == 0 || finder(i) != finder(i - 1)) {
+                let len = contacts[i..]
+                    .iter()
+                    .take_while(|c| c.finder == finder(i))
+                    .count();
+                // SAFETY: a leaf's contacts are one run, so one start writes each leaf.
+                unsafe { runs.write(finder(i) as usize, (i as u32, len as u32)) };
+            }
+        });
+        self.woken.clear();
+        std::mem::replace(&mut self.last, contacts)
     }
 }
 
@@ -241,6 +248,17 @@ fn union(parent: &[AtomicU32], a: u32, b: u32) {
     }
 }
 
+enum Solver {
+    Soft(solver::Scratch),
+    Avbd(avbd::Scratch),
+}
+
+impl Default for Solver {
+    fn default() -> Self {
+        Self::Soft(solver::Scratch::default())
+    }
+}
+
 #[derive(Default)]
 struct Native {
     bodies: Vec<Body>,
@@ -257,9 +275,15 @@ struct Native {
     /// Space a removed or fixed body changed, where sleepers must wake.
     disturbed: Vec<Aabb>,
     moved: Vec<u32>,
-    /// Last step's contacts, kept for their allocation.
+    /// The step before last's contacts, kept for their allocation.
     contacts: Vec<Contact>,
-    scratch: solver::Scratch,
+    /// Last step's awake bodies in tree order, the order each thread last wrote them in.
+    order: Vec<u32>,
+    /// Bodies woken or added since last step.
+    joined: Vec<u32>,
+    /// Set when a removal moved a body, so `order` no longer holds the right indices.
+    order_dirty: bool,
+    solver: Solver,
 }
 
 /// A tree item is a body index and which of its shapes.
@@ -276,6 +300,13 @@ fn pair_key(a: &Body, sa: usize, b: &Body, sb: usize) -> u128 {
 }
 
 impl Native {
+    fn avbd() -> Self {
+        Self {
+            solver: Solver::Avbd(avbd::Scratch::default()),
+            ..Self::default()
+        }
+    }
+
     fn index_of(&self, key: u32) -> Option<usize> {
         let i = *self.index.get(key as usize)?;
         (i != NONE).then_some(i as usize)
@@ -308,6 +339,7 @@ impl Native {
                 .expect("sleeping bodies are woken before removal");
             let b = &mut self.bodies[j];
             (b.awake, b.sleep_time) = (true, 0.0);
+            self.joined.push(j as u32);
         }
         for (key, w) in island.warm {
             self.warm.insert(key, w);
@@ -316,15 +348,18 @@ impl Native {
     }
 
     fn rebuild_rest(&mut self) {
-        let mut items = Vec::new();
-        for (i, b) in self.bodies.iter().enumerate() {
-            if b.kind == BodyKind::Fixed || b.asleep() {
-                for (s, c) in b.shapes.iter().enumerate() {
+        let bodies = &self.bodies;
+        let items = par::collect(bodies.len(), par::BODIES, |r| {
+            let mut out = Vec::new();
+            for i in r.filter(|&i| bodies[i].kind == BodyKind::Fixed || bodies[i].asleep()) {
+                for (s, c) in bodies[i].shapes.iter().enumerate() {
+                    let b = &bodies[i];
                     let aabb = c.aabb(b.position, b.rotation).grow(0.5 * SPECULATIVE);
-                    items.push((aabb, leaf(i, s)));
+                    out.push((aabb, leaf(i, s)));
                 }
             }
-        }
+            out
+        });
         self.rest.build(items);
         self.rest_dirty = false;
     }
@@ -383,14 +418,11 @@ impl Native {
         let this = &*self;
         let leaves = this.awake_tree.items();
         par::collect_into(&mut contacts, leaves.len(), par::LEAVES, |r| {
-            let (mut out, mut near) = (Vec::new(), Vec::new());
-            for &(aabb, id) in &leaves[r] {
+            let (mut out, mut near) = (Vec::with_capacity(4 * r.len()), Vec::new());
+            for at in r {
+                let (aabb, id) = leaves[at];
                 near.clear();
-                this.awake_tree.query(&aabb, |o| {
-                    if o > id {
-                        near.push(o);
-                    }
-                });
+                this.awake_tree.query_after(at, &aabb, |o| near.push(o));
                 this.rest.query(&aabb, |o| near.push(o));
                 out.extend(near.iter().filter_map(|&o| this.contact(id, o, dt)));
             }
@@ -443,6 +475,7 @@ impl Native {
         let (ca, cb) = (&a.shapes[sa], &b.shapes[sb]);
         let mut c = Contact {
             key,
+            finder: x,
             a: ia as u32,
             b: ib as u32,
             normal: m.normal,
@@ -453,7 +486,7 @@ impl Native {
         };
         let to_local = a.rotation.inverse();
         let near = (0.1 * a.extent).max(0.01).powi(2);
-        let warm = self.warm.get(key);
+        let warm = self.warm.get(key, x, y);
         for (p, &(position, separation)) in c.points.iter_mut().zip(m.points()) {
             let local = to_local * (position - a.position);
             *p = ContactPoint {
@@ -464,10 +497,63 @@ impl Native {
             };
             let Some(w) = warm else { continue };
             if let Some(j) = (0..w.count).find(|&j| (w.local[j] - local).length_squared() < near) {
-                (p.normal_impulse, p.tangent_impulse) = (w.normal[j], w.tangent[j]);
+                (p.normal_impulse, p.tangent_impulse, p.penalty) =
+                    (w.normal[j], w.tangent[j], w.penalty[j]);
             }
         }
         Some(c)
+    }
+
+    /// The awake and kinematic bodies, in last step's tree order so each thread meets the bodies it last wrote.
+    /// Also turns each kinematic target into the velocity that reaches it, and returns the targets.
+    fn awake_list(&mut self, dt: f32) -> (Vec<u32>, Vec<(usize, Vec3, Quat)>) {
+        let joined = std::mem::take(&mut self.joined);
+        let mut from = std::mem::take(&mut self.order);
+        if std::mem::take(&mut self.order_dirty) {
+            from = (0..self.bodies.len() as u32).collect();
+        } else if !joined.is_empty() {
+            // Note: a body that slept and woke within one step is in both lists.
+            let mut listed = vec![false; self.bodies.len()];
+            for &i in &from {
+                listed[i as usize] = true;
+            }
+            from.extend(
+                joined
+                    .into_iter()
+                    .filter(|&i| !std::mem::replace(&mut listed[i as usize], true)),
+            );
+        }
+        let bs = par::Shared::new(&mut self.bodies);
+        let mut awake = par::collect(from.len(), par::BODIES, |r| {
+            let pick = |&i: &u32| {
+                // SAFETY: `from` lists each body once.
+                let b = unsafe { bs.get(i as usize) };
+                match b.kind {
+                    BodyKind::Dynamic if b.awake => Some(i),
+                    BodyKind::Kinematic => {
+                        (b.velocity, b.spin) = (Vec3::ZERO, Vec3::ZERO);
+                        let Some((p, q)) = b.target else {
+                            return Some(i);
+                        };
+                        b.velocity = (p - b.position) / dt;
+                        let turn = q * b.rotation.inverse();
+                        let turn = if turn.w < 0.0 { -turn } else { turn };
+                        let (axis, angle) = turn.to_axis_angle();
+                        b.spin = axis * (angle / dt);
+                        Some(i | AIMED)
+                    }
+                    _ => None,
+                }
+            };
+            from[r].iter().filter_map(pick).collect()
+        });
+        let mut targets = Vec::new();
+        for i in awake.iter_mut().filter(|i| **i & AIMED != 0) {
+            *i &= !AIMED;
+            let (p, q) = self.bodies[*i as usize].target.take().unwrap();
+            targets.push((*i as usize, p, q));
+        }
+        (awake, targets)
     }
 
     /// Puts islands at rest to sleep and returns the island each contact went to sleep with.
@@ -525,7 +611,11 @@ impl Native {
             .collect();
         par::split(awake.len(), par::BODIES, |r| {
             for s in r.filter(|&s| dynamic[s]) {
-                rest[root[s] as usize].fetch_min(times[s].to_bits(), Ordering::Relaxed);
+                let (at, t) = (&rest[root[s] as usize], times[s].to_bits());
+                // Note: a big island shares one slot, so a write only when it lowers the time.
+                if t < at.load(Ordering::Relaxed) {
+                    at.fetch_min(t, Ordering::Relaxed);
+                }
             }
         });
         let mut island = vec![NONE; awake.len()];
@@ -590,6 +680,7 @@ impl PhysicsBackend for Native {
             awake: true,
             sleep_time: 0.0,
             island: NONE,
+            color: 0,
             target: None,
         };
         self.serial = self.serial.wrapping_add(1);
@@ -599,6 +690,9 @@ impl PhysicsBackend for Native {
             self.index.resize(key as usize + 1, NONE);
         }
         self.index[key as usize] = i as u32;
+        if desc.kind != BodyKind::Fixed {
+            self.joined.push(i as u32);
+        }
         if desc.kind == BodyKind::Fixed {
             self.rest_dirty = true;
             self.mark(i);
@@ -615,6 +709,7 @@ impl PhysicsBackend for Native {
         }
         self.index[key as usize] = NONE;
         self.rest_dirty = true;
+        self.order_dirty = true;
     }
 
     fn set_kinematic_pose(&mut self, key: u32, position: Vec3, rotation: Quat) {
@@ -628,37 +723,14 @@ impl PhysicsBackend for Native {
     fn step(&mut self, dt: f32) {
         self.wake_disturbed();
 
-        let mut awake = Vec::new();
-        let mut targets = Vec::new();
-        for (i, b) in self.bodies.iter_mut().enumerate() {
-            match b.kind {
-                BodyKind::Dynamic if b.awake => awake.push(i as u32),
-                BodyKind::Kinematic => {
-                    awake.push(i as u32);
-                    (b.velocity, b.spin) = (Vec3::ZERO, Vec3::ZERO);
-                    if let Some((p, q)) = b.target.take() {
-                        b.velocity = (p - b.position) / dt;
-                        let turn = q * b.rotation.inverse();
-                        let turn = if turn.w < 0.0 { -turn } else { turn };
-                        let (axis, angle) = turn.to_axis_angle();
-                        b.spin = axis * (angle / dt);
-                        targets.push((i, p, q));
-                    }
-                }
-                _ => {}
-            }
-        }
+        let (awake, targets) = self.awake_list(dt);
         let (mut contacts, wake) = self.find_contacts(&awake, dt);
         let awake = self.tree_order(&awake);
-        let scratch = &mut self.scratch;
-        solver::solve(
-            scratch,
-            &mut self.bodies,
-            &awake,
-            &mut contacts,
-            crate::GRAVITY,
-            dt,
-        );
+        let (bodies, g) = (&mut self.bodies, crate::GRAVITY);
+        match &mut self.solver {
+            Solver::Soft(s) => solver::solve(s, bodies, &awake, &mut contacts, g, dt),
+            Solver::Avbd(s) => avbd::solve(s, bodies, &awake, &mut contacts, g, dt),
+        }
 
         for (i, p, q) in targets {
             (self.bodies[i].position, self.bodies[i].rotation) = (p, q);
@@ -672,25 +744,25 @@ impl PhysicsBackend for Native {
                 .collect()
         });
         let slept = self.sleep(&awake, &contacts, dt);
-        self.warm.rebuild(&contacts, &slept);
-
         for (c, &id) in contacts.iter().zip(&slept).filter(|(_, id)| **id != NONE) {
             let island = self.islands[id as usize].as_mut().unwrap();
             island.warm.push((c.key, Warm::of(c)));
         }
+        self.contacts = self.warm.rebuild(contacts, 4 * self.bodies.len());
+        self.order = awake;
         for i in wake {
             self.wake(i);
         }
-        self.contacts = contacts;
     }
 
-    fn moved(&self, f: &mut dyn FnMut(u32, Vec3, Quat)) {
-        for &key in &self.moved {
-            if let Some(i) = self.index_of(key) {
-                let b = &self.bodies[i];
-                f(key, b.position, b.rotation);
-            }
-        }
+    fn moved(&self, out: &mut Vec<(u32, Vec3, Quat)>) {
+        par::collect_into(out, self.moved.len(), par::BODIES, |r| {
+            let found = self.moved[r]
+                .iter()
+                .filter_map(|&k| Some((k, self.index_of(k)?)));
+            let pose = |(k, i): (u32, usize)| (k, self.bodies[i].position, self.bodies[i].rotation);
+            found.map(pose).collect()
+        });
     }
 
     fn len(&self) -> usize {
@@ -727,11 +799,16 @@ mod tests {
     }
 
     /// Note: holds a lock, because the pool takes one outside thread at a time.
-    fn world() -> (parking_lot::MutexGuard<'static, ()>, Native) {
+    fn lock() -> parking_lot::MutexGuard<'static, ()> {
         static ONE: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
         let lock = ONE.lock();
         let _ = global::init(BackendKind::MyPool, 4);
-        (lock, Native::default())
+        lock
+    }
+
+    /// Every solver, each in an empty world.
+    fn solvers() -> [(&'static str, Native); 2] {
+        [("native", Native::default()), ("avbd", Native::avbd())]
     }
 
     fn ground(w: &mut Native) {
@@ -754,122 +831,140 @@ mod tests {
 
     #[test]
     fn a_stack_of_boxes_stands_and_falls_asleep() {
-        let (_lock, mut w) = world();
-        ground(&mut w);
-        for k in 0..8 {
-            let at = Vec3::new(0.0, 0.5 + k as f32 * 1.0, 0.0);
-            w.insert(k, &desc(BodyKind::Dynamic, at, cube(0.5)));
-        }
-        run(&mut w, 600);
-        for k in 0..8 {
-            let (p, _) = pose(&w, k);
-            let want = 0.5 + k as f32;
-            assert!(
-                Vec3::new(p.x, 0.0, p.z).length() < 0.02,
-                "box {k} drifted to {p}"
-            );
-            // Note: each contact sinks by about SLOP, more under more weight.
-            let sag = want - p.y;
-            assert!(
-                sag > 0.0 && sag < 0.01 * (k + 1) as f32,
-                "box {k} at {} not {want}",
-                p.y
-            );
-        }
-        assert!(
-            w.bodies
+        let _lock = lock();
+        for (name, mut w) in solvers() {
+            ground(&mut w);
+            for k in 0..8 {
+                let at = Vec3::new(0.0, 0.5 + k as f32 * 1.0, 0.0);
+                w.insert(k, &desc(BodyKind::Dynamic, at, cube(0.5)));
+            }
+            run(&mut w, 600);
+            for k in 0..8 {
+                let (p, _) = pose(&w, k);
+                let want = 0.5 + k as f32;
+                assert!(
+                    Vec3::new(p.x, 0.0, p.z).length() < 0.02,
+                    "{name}: box {k} drifted to {p}"
+                );
+                // Note: each contact sinks by about SLOP, more under more weight.
+                let sag = want - p.y;
+                assert!(
+                    sag > 0.0 && sag < 0.01 * (k + 1) as f32,
+                    "{name}: box {k} at {} not {want}",
+                    p.y
+                );
+            }
+            let asleep = w
+                .bodies
                 .iter()
-                .all(|b| b.asleep() || b.kind == BodyKind::Fixed)
-        );
-        assert!(w.moved.is_empty());
+                .all(|b| b.asleep() || b.kind == BodyKind::Fixed);
+            assert!(
+                asleep && w.moved.is_empty(),
+                "{name}: the stack stays awake"
+            );
+        }
     }
 
     #[test]
     fn a_pile_split_across_threads_comes_out_the_same_every_run() {
-        let (_lock, _) = world();
-        let drop = || {
-            let mut w = Native::default();
-            ground(&mut w);
-            for k in 0..512u32 {
-                let (x, y, z) = (k % 8, k / 64, (k / 8) % 8);
-                let at = Vec3::new(x as f32 * 1.1, 1.0 + y as f32 * 1.1, z as f32 * 1.1);
-                let mut d = desc(BodyKind::Dynamic, at, cube(0.5));
-                d.rotation = Quat::from_rotation_y(k as f32 * 0.37);
-                w.insert(k, &d);
-            }
-            run(&mut w, 90);
-            (0..512).map(|k| pose(&w, k)).collect::<Vec<_>>()
-        };
-        assert!(drop() == drop());
+        let _lock = lock();
+        for (name, _) in solvers() {
+            let drop = || {
+                let mut w = if name == "avbd" {
+                    Native::avbd()
+                } else {
+                    Native::default()
+                };
+                ground(&mut w);
+                for k in 0..512u32 {
+                    let (x, y, z) = (k % 8, k / 64, (k / 8) % 8);
+                    let at = Vec3::new(x as f32 * 1.1, 1.0 + y as f32 * 1.1, z as f32 * 1.1);
+                    let mut d = desc(BodyKind::Dynamic, at, cube(0.5));
+                    d.rotation = Quat::from_rotation_y(k as f32 * 0.37);
+                    w.insert(k, &d);
+                }
+                run(&mut w, 90);
+                (0..512).map(|k| pose(&w, k)).collect::<Vec<_>>()
+            };
+            assert!(drop() == drop(), "{name}: two runs differ");
+        }
     }
 
     #[test]
     fn spheres_and_capsules_rest_on_the_ground() {
-        let (_lock, mut w) = world();
-        ground(&mut w);
-        let lying = Shape::Capsule {
-            half_height: 0.5,
-            radius: 0.25,
-        };
-        let mut capsule = desc(BodyKind::Dynamic, Vec3::new(3.0, 1.0, 0.0), lying);
-        capsule.rotation = Quat::from_rotation_z(std::f32::consts::FRAC_PI_2);
-        w.insert(1, &capsule);
-        w.insert(
-            2,
-            &desc(
-                BodyKind::Dynamic,
-                Vec3::new(-3.0, 2.0, 0.0),
-                Shape::Ball { radius: 0.5 },
-            ),
-        );
-        run(&mut w, 300);
-        assert!(
-            (pose(&w, 1).0.y - 0.25).abs() < 0.02,
-            "capsule at {}",
-            pose(&w, 1).0
-        );
-        assert!(
-            (pose(&w, 2).0.y - 0.5).abs() < 0.02,
-            "ball at {}",
-            pose(&w, 2).0
-        );
+        let _lock = lock();
+        for (name, mut w) in solvers() {
+            ground(&mut w);
+            let lying = Shape::Capsule {
+                half_height: 0.5,
+                radius: 0.25,
+            };
+            let mut capsule = desc(BodyKind::Dynamic, Vec3::new(3.0, 1.0, 0.0), lying);
+            capsule.rotation = Quat::from_rotation_z(std::f32::consts::FRAC_PI_2);
+            w.insert(1, &capsule);
+            let ball = Shape::Ball { radius: 0.5 };
+            w.insert(2, &desc(BodyKind::Dynamic, Vec3::new(-3.0, 2.0, 0.0), ball));
+            run(&mut w, 300);
+            let (c, b) = (pose(&w, 1).0, pose(&w, 2).0);
+            assert!((c.y - 0.25).abs() < 0.02, "{name}: capsule at {c}");
+            assert!((b.y - 0.5).abs() < 0.02, "{name}: ball at {b}");
+        }
     }
 
     #[test]
     fn removing_the_ground_wakes_what_slept_on_it() {
-        let (_lock, mut w) = world();
-        ground(&mut w);
-        w.insert(
-            1,
-            &desc(BodyKind::Dynamic, Vec3::new(0.0, 0.5, 0.0), cube(0.5)),
-        );
-        run(&mut w, 120);
-        assert!(!w.bodies[w.index_of(1).unwrap()].awake);
-        w.remove(100);
-        run(&mut w, 30);
-        assert!(
-            pose(&w, 1).0.y < 0.0,
-            "the box falls once its ground is gone"
-        );
+        let _lock = lock();
+        for (name, mut w) in solvers() {
+            ground(&mut w);
+            let at = Vec3::new(0.0, 0.5, 0.0);
+            w.insert(1, &desc(BodyKind::Dynamic, at, cube(0.5)));
+            run(&mut w, 120);
+            assert!(
+                !w.bodies[w.index_of(1).unwrap()].awake,
+                "{name}: the box stays awake"
+            );
+            w.remove(100);
+            run(&mut w, 30);
+            let p = pose(&w, 1).0;
+            assert!(
+                p.y < 0.0,
+                "{name}: the box at {p} doesn't fall once its ground is gone"
+            );
+        }
     }
 
     #[test]
     fn a_kinematic_paddle_pushes_a_box() {
-        let (_lock, mut w) = world();
-        ground(&mut w);
-        w.insert(
-            1,
-            &desc(BodyKind::Dynamic, Vec3::new(0.0, 0.5, 0.0), cube(0.5)),
-        );
-        w.insert(
-            2,
-            &desc(BodyKind::Kinematic, Vec3::new(-2.0, 0.5, 0.0), cube(0.5)),
-        );
-        for i in 0..120 {
-            let x = -2.0 + i as f32 * 0.02;
-            w.set_kinematic_pose(2, Vec3::new(x, 0.5, 0.0), Quat::IDENTITY);
-            w.step(crate::STEP);
+        let _lock = lock();
+        for (name, mut w) in solvers() {
+            ground(&mut w);
+            let at = Vec3::new(0.0, 0.5, 0.0);
+            w.insert(1, &desc(BodyKind::Dynamic, at, cube(0.5)));
+            let paddle = Vec3::new(-2.0, 0.5, 0.0);
+            w.insert(2, &desc(BodyKind::Kinematic, paddle, cube(0.5)));
+            for i in 0..120 {
+                let x = -2.0 + i as f32 * 0.02;
+                w.set_kinematic_pose(2, Vec3::new(x, 0.5, 0.0), Quat::IDENTITY);
+                w.step(crate::STEP);
+            }
+            let p = pose(&w, 1).0;
+            assert!(p.x > 0.3, "{name}: pushed to {p}");
         }
-        assert!(pose(&w, 1).0.x > 0.3, "pushed to {}", pose(&w, 1).0);
+    }
+
+    #[test]
+    fn a_falling_box_lands_without_bouncing_through() {
+        let _lock = lock();
+        for (name, mut w) in solvers() {
+            ground(&mut w);
+            let mut d = desc(BodyKind::Dynamic, Vec3::new(0.0, 4.0, 0.0), cube(0.5));
+            d.rotation = Quat::from_rotation_x(0.4) * Quat::from_rotation_z(0.3);
+            w.insert(1, &d);
+            run(&mut w, 240);
+            let (p, q) = pose(&w, 1);
+            assert!((p.y - 0.5).abs() < 0.02, "{name}: box at {p}");
+            let up = (q * Vec3::Y).abs().max_element();
+            assert!(up > 0.999, "{name}: box rests tilted, {q}");
+        }
     }
 }

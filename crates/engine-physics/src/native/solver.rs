@@ -5,9 +5,9 @@ use std::ops::Range;
 
 use glam::{Mat3, Quat, Vec3};
 
-use super::par::{self, Shared};
 use super::{Body, Contact, SLOP};
 use crate::backend::BodyKind;
+use crate::par::{self, Shared};
 
 const SUBSTEPS: u32 = 4;
 const CONTACT_HERTZ: f32 = 30.0;
