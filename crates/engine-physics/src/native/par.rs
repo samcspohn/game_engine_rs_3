@@ -5,58 +5,96 @@ use std::ops::Range;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use engine_core::util::parallel::global;
+use engine_core::util::numa;
+use engine_core::util::parallel::{Split, global};
 use parking_lot::Mutex;
 
-/// How many of the pool's threads one dispatch may use, set by `ENGINE_PHYSICS_THREADS`.
-/// Note: every dispatch waits for each thread it takes, so one preempted thread stalls the step.
+/// The most threads one dispatch may recruit, set by `ENGINE_PHYSICS_THREADS`.
+/// Note: one per core by default, because a core's second thread made every pile slower.
 fn threads() -> usize {
     static THREADS: OnceLock<usize> = OnceLock::new();
     *THREADS.get_or_init(|| {
         let set = std::env::var("ENGINE_PHYSICS_THREADS").ok();
-        let n = set.map_or(32, |n| {
+        let cores = global::num_threads() / numa::threads_per_core();
+        let n = set.map_or(cores, |n| {
             n.parse().expect("ENGINE_PHYSICS_THREADS must be a number")
         });
         n.clamp(1, global::num_threads())
     })
 }
 
-/// Runs `f` over `0..n` in blocks of `block` items on the engine's pool.
-/// Note: a single block runs on the calling thread, so small scenes skip the dispatch.
-pub(super) fn blocks(n: usize, block: usize, f: impl Fn(Range<usize>) + Sync + Send) {
-    let count = n.div_ceil(block);
-    if count <= 1 {
+/// How a loop's items are shared out. A dispatch recruits one thread per `per_thread` items.
+/// A thread that finishes early steals `grain` items at a time from the others.
+#[derive(Clone, Copy)]
+pub(super) struct Work {
+    pub grain: usize,
+    pub per_thread: usize,
+}
+
+/// Solver constraints, the heaviest items per pass.
+pub(super) const CONSTRAINTS: Work = Work {
+    grain: 8,
+    per_thread: 32,
+};
+/// Passes over bodies, which are cheap per body.
+pub(super) const BODIES: Work = Work {
+    grain: 64,
+    per_thread: 256,
+};
+/// Tree leaves, each queried against both trees for contacts.
+pub(super) const LEAVES: Work = Work {
+    grain: 16,
+    per_thread: 32,
+};
+
+/// Runs `f` over `0..n` on the engine's pool, with one contiguous share per thread.
+/// Note: a loop of one thread's worth runs on the calling thread, so small scenes skip the dispatch.
+pub(super) fn split(n: usize, work: Work, f: impl Fn(Range<usize>) + Sync + Send) {
+    let threads = threads().min(n.div_ceil(work.per_thread.max(1)));
+    if threads <= 1 {
         if n > 0 {
             f(0..n);
         }
         return;
     }
-    // Threads take the next block until none are left, so a slow block doesn't hold up the rest.
-    let next = AtomicUsize::new(0);
-    global::parallel_for(0..count.min(threads()), |_| {
-        loop {
-            let b = next.fetch_add(1, Ordering::Relaxed);
-            if b >= count {
-                break;
-            }
-            f(b * block..((b + 1) * block).min(n));
-        }
-    });
+    let split = Split {
+        grain: work.grain,
+        threads,
+    };
+    global::parallel_for_split(0..n, split, f);
 }
 
-/// Joins what each block returns, in the same order a single thread would.
+/// Joins what each call of `f` returns, in the same order a single thread would.
 pub(super) fn collect<T: Send>(
     n: usize,
-    block: usize,
+    work: Work,
     f: impl Fn(Range<usize>) -> Vec<T> + Sync + Send,
 ) -> Vec<T> {
-    let parts = Mutex::new(Vec::new());
-    blocks(n, block, |r| {
-        let start = r.start;
-        let out = f(r);
-        parts.lock().push((start, out));
-    });
-    let mut parts = parts.into_inner();
+    let mut out = Vec::new();
+    collect_into(&mut out, n, work, f);
+    out
+}
+
+/// `collect`, into `out`'s allocation.
+pub(super) fn collect_into<T: Send>(
+    out: &mut Vec<T>,
+    n: usize,
+    work: Work,
+    f: impl Fn(Range<usize>) -> Vec<T> + Sync + Send,
+) {
+    // Note: a mutex here put every thread to sleep several times a step at 128 threads.
+    let mut parts = Vec::with_capacity(n);
+    let count = AtomicUsize::new(0);
+    {
+        let spare = Shared::new(&mut parts.spare_capacity_mut()[..n]);
+        split(n, work, |r| {
+            let at = count.fetch_add(1, Ordering::Relaxed);
+            // SAFETY: each call of `f` gets its own index, and there are at most `n` calls.
+            unsafe { spare.get(at) }.write((r.start, f(r)));
+        });
+    }
+    // SAFETY: the first `count` slots were written above.
+    unsafe { parts.set_len(count.into_inner()) };
     parts.sort_unstable_by_key(|p| p.0);
     let mut starts = Vec::with_capacity(parts.len());
     let total = parts.iter().fold(0, |at, p| {
@@ -64,43 +102,59 @@ pub(super) fn collect<T: Send>(
         at + p.1.len()
     });
     let parts: Vec<Mutex<Vec<T>>> = parts.into_iter().map(|p| Mutex::new(p.1)).collect();
-    let mut out = Vec::with_capacity(total);
+    out.clear();
+    out.reserve(total);
     {
         let spare = Shared::new(&mut out.spare_capacity_mut()[..total]);
-        blocks(parts.len(), 1, |r| {
-            for i in r {
-                let part = std::mem::take(&mut *parts[i].lock());
-                for (k, v) in part.into_iter().enumerate() {
-                    // SAFETY: each part fills its own range of `out`.
-                    unsafe { spare.get(starts[i] + k) }.write(v);
+        split(
+            parts.len(),
+            Work {
+                grain: 1,
+                per_thread: 1,
+            },
+            |r| {
+                for i in r {
+                    let part = std::mem::take(&mut *parts[i].lock());
+                    for (k, v) in part.into_iter().enumerate() {
+                        // SAFETY: each part fills its own range of `out`.
+                        unsafe { spare.get(starts[i] + k) }.write(v);
+                    }
                 }
-            }
-        });
+            },
+        );
     }
     // SAFETY: the parts cover `0..total` exactly.
     unsafe { out.set_len(total) };
-    out
 }
 
 /// Fills `0..n` with `f(i)`, in parallel.
-pub(super) fn fill<T: Send>(
+pub(super) fn fill<T: Send>(n: usize, work: Work, f: impl Fn(usize) -> T + Sync + Send) -> Vec<T> {
+    let mut out = Vec::new();
+    fill_into(&mut out, n, work, f);
+    out
+}
+
+/// `fill`, into `out`'s allocation.
+/// Note: a buffer this big would be unmapped and faulted back in every step.
+pub(super) fn fill_into<T: Send>(
+    out: &mut Vec<T>,
     n: usize,
-    block: usize,
+    work: Work,
     f: impl Fn(usize) -> T + Sync + Send,
-) -> Vec<T> {
-    let mut out = Vec::with_capacity(n);
+) {
+    out.clear();
+    out.reserve(n);
     {
         let spare = Shared::new(&mut out.spare_capacity_mut()[..n]);
-        blocks(n, block, |r| {
+        split(n, work, |r| {
             for i in r {
-                // SAFETY: each index is in exactly one block.
+                // SAFETY: the pool hands out each index once.
                 unsafe { spare.get(i) }.write(f(i));
             }
         });
     }
     // SAFETY: every slot in `0..n` was written above.
     unsafe { out.set_len(n) };
-    out
 }
 
 /// A slice that several threads write, each at indices no other thread touches.

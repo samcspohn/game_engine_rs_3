@@ -4,6 +4,7 @@ use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
 use engine_core::transform::TransformHierarchy;
+use engine_core::util::parallel;
 use engine_core::{Entity, System, World};
 use glam::{Quat, Vec3};
 
@@ -20,6 +21,9 @@ pub struct Physics {
     backend: Box<dyn PhysicsBackend>,
     kinematic: BTreeSet<u32>,
     pending: f32,
+    /// The last step's moved poses, then the same grouped by write-back task.
+    poses: Vec<(u32, Vec3, Quat)>,
+    by_task: Vec<(u32, Vec3, Quat)>,
     trace: Option<Trace>,
 }
 
@@ -40,6 +44,8 @@ impl Physics {
             backend: (backend.make)(),
             kinematic: BTreeSet::new(),
             pending: 0.0,
+            poses: Vec::new(),
+            by_task: Vec::new(),
             trace,
         }
     }
@@ -108,24 +114,93 @@ fn shape<C: Collider>(world: &World, e: Entity, scale: Vec3, out: &mut Vec<Shape
     }
 }
 
+/// A parent's global pose, read once and reused while the next bodies share that parent.
+struct ParentPose {
+    idx: u32,
+    inv: Quat,
+    position: Vec3,
+    scale: Vec3,
+}
+
 /// Note: a body with a parent gets its pose written back relative to that parent.
-fn write_global(h: &TransformHierarchy, key: u32, position: Vec3, rotation: Quat) {
+fn write_global(
+    h: &TransformHierarchy,
+    key: u32,
+    position: Vec3,
+    rotation: Quat,
+    parent: &mut Option<ParentPose>,
+) {
     let Some(t) = h.get_transform(key) else {
         return;
     };
     let g = t.lock();
-    let (position, rotation) = match g.get_parent().and_then(|p| h.get_transform(p)) {
+    let (position, rotation) = match g.get_parent() {
         Some(p) => {
-            let p = p.lock();
-            let inv = p.get_global_rotation().inverse();
-            let local = inv * (position - p.get_global_position()) / p.get_global_scale();
-            (local, inv * rotation)
+            if parent.as_ref().is_none_or(|c| c.idx != p) {
+                let Some(pt) = h.get_transform(p) else { return };
+                let pg = pt.lock();
+                *parent = Some(ParentPose {
+                    idx: p,
+                    inv: pg.get_global_rotation().inverse(),
+                    position: pg.get_global_position(),
+                    scale: pg.get_global_scale(),
+                });
+            }
+            let c = parent.as_ref().unwrap();
+            let local = c.inv * (position - c.position) / c.scale;
+            (local, c.inv * rotation)
         }
         None => (position, rotation),
     };
     g.set_position(position);
     g.set_rotation(rotation);
 }
+
+/// Writes poses with the same split of slots as the engine's component sweep,
+/// so each one lands on the thread that already holds that entity in cache.
+fn write_back(
+    h: &TransformHierarchy,
+    poses: &[(u32, Vec3, Quat)],
+    by_task: &mut Vec<(u32, Vec3, Quat)>,
+) {
+    if poses.is_empty() {
+        return;
+    }
+    let layout = parallel::bitmap_task_layout(h.len().div_ceil(32));
+    let per = layout.entities_per_task();
+    // A counting sort by task, which is all the order the split needs.
+    let mut start = vec![0usize; layout.n_tasks + 1];
+    for p in poses {
+        start[p.0 as usize / per + 1] += 1;
+    }
+    for t in 0..layout.n_tasks {
+        start[t + 1] += start[t];
+    }
+    let mut next = start.clone();
+    by_task.clear();
+    by_task.resize(poses.len(), (0, Vec3::ZERO, Quat::IDENTITY));
+    for &p in poses {
+        let t = p.0 as usize / per;
+        by_task[next[t]] = p;
+        next[t] += 1;
+    }
+    let by_task = &*by_task;
+    let body = |tasks: std::ops::Range<usize>| {
+        // Every body of one parent would otherwise queue on that parent's lock.
+        let mut parent = None;
+        for &(k, p, r) in &by_task[start[tasks.start]..start[tasks.end]] {
+            write_global(h, k, p, r, &mut parent);
+        }
+    };
+    // Note: a dispatch over every task of a big world costs more than a few poses.
+    if poses.len() < PARALLEL_WRITE_BACK {
+        body(0..layout.n_tasks);
+    } else {
+        parallel::global::parallel_for(0..layout.n_tasks, body);
+    }
+}
+
+const PARALLEL_WRITE_BACK: usize = 1024;
 
 impl System for Physics {
     fn step(&mut self, world: &World, dt: f32) {
@@ -149,7 +224,10 @@ impl System for Physics {
             steps += 1;
         }
         let stepped = Instant::now();
-        self.backend.moved(&mut |k, p, r| write_global(h, k, p, r));
+        let poses = &mut self.poses;
+        poses.clear();
+        self.backend.moved(&mut |k, p, r| poses.push((k, p, r)));
+        write_back(h, poses, &mut self.by_task);
         if let Some(trace) = &mut self.trace {
             trace.record(self.name, self.backend.len(), steps, start, stepped);
         }

@@ -11,6 +11,7 @@ mod solver;
 
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use glam::{Quat, Vec3};
 
@@ -173,21 +174,70 @@ impl WarmCache {
 
     /// Keeps the contacts that stayed awake, which `island` marks with `NONE`.
     fn rebuild(&mut self, contacts: &[Contact], island: &[u32]) {
-        let of = par::fill(contacts.len(), 4096, |i| match island[i] {
-            NONE => shard(contacts[i].key) as u8,
-            _ => u8::MAX,
-        });
+        let of = par::fill(
+            contacts.len(),
+            par::Work {
+                grain: 1024,
+                per_thread: 4096,
+            },
+            |i| match island[i] {
+                NONE => shard(contacts[i].key) as u8,
+                _ => u8::MAX,
+            },
+        );
         let maps = par::Shared::new(&mut self.0);
-        let per_block = if contacts.len() < 4096 { SHARDS } else { 1 };
-        par::blocks(SHARDS, per_block, |r| {
-            for s in r {
-                // SAFETY: each shard is in one block.
-                let map = unsafe { maps.get(s) };
-                map.clear();
-                let mine = contacts.iter().zip(&of).filter(|(_, o)| **o as usize == s);
-                map.extend(mine.map(|(c, _)| (c.key, Warm::of(c))));
-            }
-        });
+        let per_thread = if contacts.len() < 4096 { SHARDS } else { 1 };
+        par::split(
+            SHARDS,
+            par::Work {
+                grain: 1,
+                per_thread,
+            },
+            |r| {
+                for s in r {
+                    // SAFETY: the pool hands out each shard once.
+                    let map = unsafe { maps.get(s) };
+                    map.clear();
+                    let mine = contacts.iter().zip(&of).filter(|(_, o)| **o as usize == s);
+                    map.extend(mine.map(|(c, _)| (c.key, Warm::of(c))));
+                }
+            },
+        );
+    }
+}
+
+/// Note: a root is always linked under a smaller one, so each root is its set's smallest member.
+fn find(parent: &[AtomicU32], mut x: u32) -> u32 {
+    loop {
+        let up = parent[x as usize].load(Ordering::Relaxed);
+        if up == x {
+            return x;
+        }
+        let next = parent[up as usize].load(Ordering::Relaxed);
+        if next != up {
+            let _ = parent[x as usize].compare_exchange_weak(
+                up,
+                next,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            );
+        }
+        x = next;
+    }
+}
+
+fn union(parent: &[AtomicU32], a: u32, b: u32) {
+    loop {
+        let (ra, rb) = (find(parent, a), find(parent, b));
+        if ra == rb {
+            return;
+        }
+        let (hi, lo) = (ra.max(rb), ra.min(rb));
+        let linked =
+            parent[hi as usize].compare_exchange(hi, lo, Ordering::Relaxed, Ordering::Relaxed);
+        if linked.is_ok() {
+            return;
+        }
     }
 }
 
@@ -207,6 +257,9 @@ struct Native {
     /// Space a removed or fixed body changed, where sleepers must wake.
     disturbed: Vec<Aabb>,
     moved: Vec<u32>,
+    /// Last step's contacts, kept for their allocation.
+    contacts: Vec<Contact>,
+    scratch: solver::Scratch,
 }
 
 /// A tree item is a body index and which of its shapes.
@@ -308,7 +361,7 @@ impl Native {
 
     fn find_contacts(&mut self, awake: &[u32], dt: f32) -> (Vec<Contact>, Vec<usize>) {
         let bodies = &self.bodies;
-        let items = par::collect(awake.len(), 256, |r| {
+        let items = par::collect(awake.len(), par::BODIES, |r| {
             let mut out = Vec::new();
             for &i in &awake[r] {
                 let b = &bodies[i as usize];
@@ -326,9 +379,10 @@ impl Native {
         if self.rest_dirty {
             self.rebuild_rest();
         }
+        let mut contacts = std::mem::take(&mut self.contacts);
         let this = &*self;
         let leaves = this.awake_tree.items();
-        let contacts = par::collect(leaves.len(), 64, |r| {
+        par::collect_into(&mut contacts, leaves.len(), par::LEAVES, |r| {
             let (mut out, mut near) = (Vec::new(), Vec::new());
             for &(aabb, id) in &leaves[r] {
                 near.clear();
@@ -342,15 +396,30 @@ impl Native {
             }
             out
         });
-        let mut wake = Vec::new();
-        for c in &contacts {
-            for i in [c.a as usize, c.b as usize] {
-                if self.bodies[i].asleep() {
-                    wake.push(i);
-                }
+        let bodies = &self.bodies;
+        let wake = par::collect(contacts.len(), par::BODIES, |r| {
+            let ends = contacts[r]
+                .iter()
+                .flat_map(|c| [c.a as usize, c.b as usize]);
+            ends.filter(|&i| bodies[i].asleep()).collect()
+        });
+        (contacts, wake)
+    }
+
+    /// `awake` in the order the awake tree holds it, so nearby bodies sit together.
+    /// Contacts come out in that order too, so a thread's share of bodies matches its share of contacts.
+    fn tree_order(&self, awake: &[u32]) -> Vec<u32> {
+        let mut seen = vec![false; self.bodies.len()];
+        let mut out = Vec::with_capacity(awake.len());
+        for &(_, id) in self.awake_tree.items() {
+            let i = unleaf(id).0;
+            if !std::mem::replace(&mut seen[i], true) {
+                out.push(i as u32);
             }
         }
-        (contacts, wake)
+        // Note: a body with no shapes isn't in the tree.
+        out.extend(awake.iter().filter(|&&i| !seen[i as usize]));
+        out
     }
 
     /// The contact between two tree items, if their shapes are close enough to touch this step.
@@ -404,67 +473,68 @@ impl Native {
     /// Puts islands at rest to sleep and returns the island each contact went to sleep with.
     fn sleep(&mut self, awake: &[u32], contacts: &[Contact], dt: f32) -> Vec<u32> {
         let bodies = &self.bodies;
-        let dynamic = par::fill(awake.len(), 1024, |s| {
+        let dynamic = par::fill(awake.len(), par::BODIES, |s| {
             bodies[awake[s] as usize].kind == BodyKind::Dynamic
         });
         let mut slot = vec![NONE; self.bodies.len()];
-        for (s, &i) in awake.iter().enumerate() {
-            if dynamic[s] {
-                slot[i as usize] = s as u32;
+        let ss = par::Shared::new(&mut slot);
+        par::split(awake.len(), par::BODIES, |r| {
+            for s in r.filter(|&s| dynamic[s]) {
+                // SAFETY: `awake` lists each body once.
+                unsafe { ss.write(awake[s] as usize, s as u32) };
             }
-        }
-        let mut parent: Vec<u32> = (0..awake.len() as u32).collect();
-        fn find(parent: &mut [u32], mut x: u32) -> u32 {
-            while parent[x as usize] != x {
-                parent[x as usize] = parent[parent[x as usize] as usize];
-                x = parent[x as usize];
-            }
-            x
-        }
-        let mut keep = vec![false; awake.len()];
-        for c in contacts {
-            let (sa, sb) = (slot[c.a as usize], slot[c.b as usize]);
-            if sa != NONE && sb != NONE {
-                let (ra, rb) = (find(&mut parent, sa), find(&mut parent, sb));
-                parent[ra as usize] = rb;
-                continue;
-            }
-            // A moving kinematic body keeps what it touches awake.
-            for (s, other) in [(sa, c.b), (sb, c.a)] {
-                let o = &self.bodies[other as usize];
-                let moving = o.velocity != Vec3::ZERO || o.spin != Vec3::ZERO;
-                if s != NONE && o.kind == BodyKind::Kinematic && moving {
-                    keep[s as usize] = true;
+        });
+        let parent: Vec<AtomicU32> = (0..awake.len() as u32).map(AtomicU32::new).collect();
+        let keep: Vec<AtomicBool> = (0..awake.len()).map(|_| AtomicBool::new(false)).collect();
+        par::split(contacts.len(), par::BODIES, |r| {
+            for c in &contacts[r] {
+                let (sa, sb) = (slot[c.a as usize], slot[c.b as usize]);
+                if sa != NONE && sb != NONE {
+                    union(&parent, sa, sb);
+                    continue;
+                }
+                // A moving kinematic body keeps what it touches awake.
+                for (s, other) in [(sa, c.b), (sb, c.a)] {
+                    let o = &bodies[other as usize];
+                    let moving = o.velocity != Vec3::ZERO || o.spin != Vec3::ZERO;
+                    if s != NONE && o.kind == BodyKind::Kinematic && moving {
+                        keep[s as usize].store(true, Ordering::Relaxed);
+                    }
                 }
             }
-        }
+        });
+        let root = par::fill(awake.len(), par::BODIES, |s| find(&parent, s as u32));
         let bs = par::Shared::new(&mut self.bodies);
-        let times = par::fill(awake.len(), 512, |s| {
+        let times = par::fill(awake.len(), par::BODIES, |s| {
             if !dynamic[s] {
                 return f32::MAX;
             }
             // SAFETY: `awake` lists each body once.
             let b = unsafe { bs.get(awake[s] as usize) };
             let speed = b.velocity.length() + b.extent * b.spin.length();
-            b.sleep_time = if speed > SLEEP_SPEED || keep[s] {
+            b.sleep_time = if speed > SLEEP_SPEED || keep[s].load(Ordering::Relaxed) {
                 0.0
             } else {
                 b.sleep_time + dt
             };
             b.sleep_time
         });
-        let mut rest = vec![f32::MAX; awake.len()];
-        for s in (0..awake.len()).filter(|&s| dynamic[s]) {
-            let r = find(&mut parent, s as u32) as usize;
-            rest[r] = rest[r].min(times[s]);
-        }
+        // Note: a time is never negative, so its bits sort the same way it does.
+        let rest: Vec<AtomicU32> = (0..awake.len())
+            .map(|_| AtomicU32::new(f32::MAX.to_bits()))
+            .collect();
+        par::split(awake.len(), par::BODIES, |r| {
+            for s in r.filter(|&s| dynamic[s]) {
+                rest[root[s] as usize].fetch_min(times[s].to_bits(), Ordering::Relaxed);
+            }
+        });
         let mut island = vec![NONE; awake.len()];
         for (s, &i) in awake.iter().enumerate() {
             if !dynamic[s] {
                 continue;
             }
-            let r = find(&mut parent, s as u32) as usize;
-            if rest[r] < TIME_TO_SLEEP {
+            let r = root[s] as usize;
+            if f32::from_bits(rest[r].load(Ordering::Relaxed)) < TIME_TO_SLEEP {
                 continue;
             }
             if island[r] == NONE {
@@ -480,16 +550,15 @@ impl Native {
                 .push(key);
             self.rest_dirty = true;
         }
-        let of = |c: &Contact, parent: &mut [u32]| {
+        let of = |c: &Contact| {
             let s = [slot[c.a as usize], slot[c.b as usize]]
                 .into_iter()
                 .find(|&s| s != NONE)?;
-            Some(island[find(parent, s) as usize])
+            Some(island[root[s as usize] as usize])
         };
-        contacts
-            .iter()
-            .map(|c| of(c, &mut parent).unwrap_or(NONE))
-            .collect()
+        par::fill(contacts.len(), par::BODIES, |k| {
+            of(&contacts[k]).unwrap_or(NONE)
+        })
     }
 }
 
@@ -558,6 +627,7 @@ impl PhysicsBackend for Native {
 
     fn step(&mut self, dt: f32) {
         self.wake_disturbed();
+
         let mut awake = Vec::new();
         let mut targets = Vec::new();
         for (i, b) in self.bodies.iter_mut().enumerate() {
@@ -579,18 +649,31 @@ impl PhysicsBackend for Native {
             }
         }
         let (mut contacts, wake) = self.find_contacts(&awake, dt);
-        solver::solve(&mut self.bodies, &awake, &mut contacts, crate::GRAVITY, dt);
+        let awake = self.tree_order(&awake);
+        let scratch = &mut self.scratch;
+        solver::solve(
+            scratch,
+            &mut self.bodies,
+            &awake,
+            &mut contacts,
+            crate::GRAVITY,
+            dt,
+        );
+
         for (i, p, q) in targets {
             (self.bodies[i].position, self.bodies[i].rotation) = (p, q);
         }
-        self.moved.clear();
-        let dynamic = awake
-            .iter()
-            .map(|&i| &self.bodies[i as usize])
-            .filter(|b| b.kind == BodyKind::Dynamic);
-        self.moved.extend(dynamic.map(|b| b.key));
+        let bodies = &self.bodies;
+        par::collect_into(&mut self.moved, awake.len(), par::BODIES, |r| {
+            let dynamic = awake[r].iter().map(|&i| &bodies[i as usize]);
+            dynamic
+                .filter(|b| b.kind == BodyKind::Dynamic)
+                .map(|b| b.key)
+                .collect()
+        });
         let slept = self.sleep(&awake, &contacts, dt);
         self.warm.rebuild(&contacts, &slept);
+
         for (c, &id) in contacts.iter().zip(&slept).filter(|(_, id)| **id != NONE) {
             let island = self.islands[id as usize].as_mut().unwrap();
             island.warm.push((c.key, Warm::of(c)));
@@ -598,6 +681,7 @@ impl PhysicsBackend for Native {
         for i in wake {
             self.wake(i);
         }
+        self.contacts = contacts;
     }
 
     fn moved(&self, f: &mut dyn FnMut(u32, Vec3, Quat)) {

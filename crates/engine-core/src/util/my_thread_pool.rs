@@ -64,6 +64,23 @@ const SPIN_ITERS: u32 = 1 << 20;
 /// tail still splits finely enough for thieves to balance stragglers.
 const STEAL_GRAIN: u64 = 256;
 
+/// How one dispatch is split, for work whose items are much heavier than
+/// a transform's. `grain` replaces `STEAL_GRAIN` as the smallest range an
+/// owner claims, so it is also the finest a thief can take. `threads`
+/// caps the participants, the caller included.
+#[derive(Clone, Copy, Debug)]
+pub struct Split {
+    pub grain: usize,
+    pub threads: usize,
+}
+
+impl Split {
+    pub const DEFAULT: Split = Split {
+        grain: STEAL_GRAIN as usize,
+        threads: usize::MAX,
+    };
+}
+
 /// Maximum `parallel_for` nesting depth per thread. Each thread owns
 /// `MAX_DEPTH` cursor rows; a dispatch at depth `d` seeds the caller's
 /// row `d` (an outer dispatch's cursor at row `d-1` may still hold
@@ -113,11 +130,17 @@ const BG_ASSIGNMENT: u32 = u32::MAX;
 //   * Wake the two roots of a binary tree over the member list: seed
 //     child's cursor → store child's mailbox (Release) → unpark. Each
 //     woken worker wakes its own two children the same way, so wake
-//     latency is O(log n) and only claimed workers are touched.
+//     latency is O(log n) and only claimed workers are touched. A worker
+//     takes its mailbox with a CAS.
 //   * Every participant runs the same loop: drain own cursor in
 //     STEAL_GRAIN chunks, then sweep all cursor rows for ranges tagged
 //     with this job and steal half of any it finds. A full empty sweep
 //     means the job has no unclaimed work left.
+//   * Revoke: if members still haven't left REVOKE_SPINS past the
+//     caller's empty sweep, it walks the wake tree and CASes back every
+//     mailbox not yet taken. It wakes that member's children in its
+//     place and runs its slice. So a claimed worker that was preempted
+//     before starting never stalls the dispatch for long.
 //   * Barrier: claimed workers decrement `joiners` when they exit the
 //     sweep; scavenging thieves increment/decrement around their visit.
 //     The caller spins until `joiners == 0`. At that point every seeded
@@ -221,6 +244,8 @@ struct Job {
     /// Caller + claimed workers; slice `v` of the range goes to wake-tree
     /// node `v` in `0..n_participants`.
     n_participants: usize,
+    /// Smallest range an owner claims from its cursor. See [`Split`].
+    grain: u64,
 }
 
 const EMPTY_JOB: Job = Job {
@@ -229,6 +254,7 @@ const EMPTY_JOB: Job = Job {
     start: 0,
     size: 0,
     n_participants: 1,
+    grain: STEAL_GRAIN,
 };
 
 unsafe fn noop_call(_: *const (), _: Range<usize>) {}
@@ -489,7 +515,7 @@ unsafe fn run_job(shared: &Shared, slot: &JobSlot, jid: u64, own_cursor: usize) 
             // unclaimed back half stays in the cursor for thieves, and
             // the drain finishes in O(log(slice / STEAL_GRAIN)) claims.
             let remaining = e - s;
-            s + (remaining / 2).max(STEAL_GRAIN).min(remaining)
+            s + (remaining / 2).max(job.grain).min(remaining)
         } else {
             e
         };
@@ -510,6 +536,53 @@ unsafe fn run_job(shared: &Shared, slot: &JobSlot, jid: u64, own_cursor: usize) 
     }
     if stealing {
         unsafe { steal_sweep(shared, own_cursor / MAX_DEPTH, tag, &job) };
+    }
+}
+
+/// How many spins, about 1 ms, a dispatcher with no work left waits on its
+/// members before it takes back the assignments they haven't picked up.
+/// Note: a clock read here instead slowed every dispatch.
+const REVOKE_SPINS: u32 = 1 << 16;
+
+/// Takes back every assignment of `jid` not yet picked up, so a member
+/// that was preempted before starting can't hold the job open.
+/// Note: only safe once the caller's steal sweep found no work left.
+fn revoke(shared: &Shared, slot: &JobSlot, slot_idx: usize, jid: u64, node: usize) {
+    let job = unsafe { *slot.job.get() };
+    let members = unsafe { &*slot.members.get() };
+    for c in (node * 2 + 1)..(node * 2 + 3).min(job.n_participants) {
+        let w = members[c - 1] as usize;
+        let m = pack_mailbox(jid, slot_idx as u32, (c - 1) as u32);
+        let mailbox = &shared.mailboxes[w - 1].packed;
+        let taken_back = mailbox.load(Ordering::Relaxed) == m
+            && mailbox
+                .compare_exchange(m, 0, Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok();
+        if taken_back {
+            // `c` never started, so it never woke its children either.
+            wake_children(shared, slot_idx, jid, c);
+            // Its parent seeded its cursor, so thieves may have part of it.
+            let cursor = &shared.cursors[w * MAX_DEPTH].packed;
+            loop {
+                let packed = cursor.load(Ordering::Acquire);
+                let (s, e, t) = unpack_cursor(packed);
+                if t != jid as u32 || s >= e {
+                    break;
+                }
+                let all = pack_cursor(e, e, t);
+                if cursor
+                    .compare_exchange(packed, all, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+                {
+                    unsafe { (job.call_fn)(job.body_ptr, s as usize..e as usize) };
+                }
+            }
+            slot.joiners.fetch_sub(1, Ordering::Release);
+            let bit = 1 << ((w - 1) % 64);
+            shared.idle_mask[(w - 1) / 64].fetch_or(bit, Ordering::AcqRel);
+        } else {
+            revoke(shared, slot, slot_idx, jid, c);
+        }
     }
 }
 
@@ -623,7 +696,6 @@ fn worker_main(participant: usize, shared: Arc<Shared>) {
     let mailbox = &shared.mailboxes[participant - 1];
     let mask_word = &shared.idle_mask[(participant - 1) / 64];
     let bit = 1u64 << ((participant - 1) % 64);
-    let mut last: u128 = 0;
     loop {
         // Wait for an assignment: pure-load spin (the mailbox line stays
         // Shared across cores), then park indefinitely. Safe because
@@ -632,7 +704,13 @@ fn worker_main(participant: usize, shared: Arc<Shared>) {
         let mut idle: u32 = 0;
         let m = loop {
             let m = mailbox.packed.load(Ordering::Acquire);
-            if m != last {
+            // Note: the CAS fails if the dispatcher took the assignment back first.
+            if m != 0
+                && mailbox
+                    .packed
+                    .compare_exchange(m, 0, Ordering::Acquire, Ordering::Relaxed)
+                    .is_ok()
+            {
                 break m;
             }
             if shared.shutdown.load(Ordering::Relaxed) {
@@ -645,7 +723,6 @@ fn worker_main(participant: usize, shared: Arc<Shared>) {
                 thread::park();
             }
         };
-        last = m;
         if shared.shutdown.load(Ordering::Relaxed) {
             return;
         }
@@ -839,6 +916,16 @@ impl ThreadPool {
     where
         F: Fn(Range<usize>) + Sync + Send,
     {
+        self.parallel_for_split(range, Split::DEFAULT, body)
+    }
+
+    /// [`parallel_for`](Self::parallel_for) with its own claim grain and
+    /// participant cap. Slice `v` still goes to the `v`-th lowest idle
+    /// worker, so back-to-back dispatches of the same split keep affinity.
+    pub fn parallel_for_split<F>(&self, range: Range<usize>, split: Split, body: F)
+    where
+        F: Fn(Range<usize>) + Sync + Send,
+    {
         let size = range.end.saturating_sub(range.start);
         if size == 0 {
             return;
@@ -907,9 +994,10 @@ impl ThreadPool {
         // SAFETY: slot is LOCKED and all joiners of its previous job
         // have left (alloc_slot waited), so we are the sole accessor of
         // its UnsafeCell fields until publication.
-        let claimed = claim_workers(shared, (size - 1).min(shared.num_threads - 1), unsafe {
-            &mut *slot.members.get()
-        });
+        let want = (size - 1)
+            .min(shared.num_threads - 1)
+            .min(split.threads.max(1) - 1);
+        let claimed = claim_workers(shared, want, unsafe { &mut *slot.members.get() });
         let n_participants = claimed + 1;
         unsafe {
             *slot.job.get() = Job {
@@ -918,6 +1006,7 @@ impl ThreadPool {
                 start: range.start,
                 size,
                 n_participants,
+                grain: split.grain.max(1) as u64,
             };
         }
         // Pre-count the claimed workers in `joiners` before anything can
@@ -949,6 +1038,9 @@ impl ThreadPool {
         let mut idle: u32 = 0;
         while slot.joiners.load(Ordering::Acquire) != 0 {
             idle = idle.saturating_add(1);
+            if idle.is_multiple_of(REVOKE_SPINS) && shared.work_stealing {
+                revoke(shared, slot, slot_idx, jid, 0);
+            }
             if idle < SPIN_ITERS {
                 std::hint::spin_loop();
             } else {
@@ -1078,6 +1170,14 @@ pub mod global {
     }
 
     #[inline]
+    pub fn parallel_for_split<F>(range: Range<usize>, split: super::Split, body: F)
+    where
+        F: Fn(Range<usize>) + Sync + Send,
+    {
+        pool().parallel_for_split(range, split, body)
+    }
+
+    #[inline]
     pub fn spawn_background<F>(f: F)
     where
         F: FnOnce() + Send + 'static,
@@ -1158,7 +1258,7 @@ mod tests {
     use super::*;
     use std::cell::Cell;
     use std::collections::HashMap;
-    use std::sync::atomic::{AtomicU64 as StdAtomicU64, AtomicU8, AtomicUsize};
+    use std::sync::atomic::{AtomicU8, AtomicU64 as StdAtomicU64, AtomicUsize};
     use std::time::Duration;
 
     // ---- Per-thread unique tag (used by the stealing-observation test) ----
@@ -1484,6 +1584,64 @@ mod tests {
 
     /// Stealing also fires when the *stall* is on a worker's slice
     /// rather than main's. Symmetric counterpart to the test above.
+    #[test]
+    fn dispatches_on_more_workers_than_cpus_still_visit_every_item_once() {
+        // Note: oversubscribed so some members start late and get taken back.
+        let cpus = thread::available_parallelism().map_or(8, |n| n.get());
+        let pool = ThreadPool::new((cpus + cpus / 4).min(511));
+        let n = 2000usize;
+        let visits: Vec<AtomicU8> = (0..n).map(|_| AtomicU8::new(0)).collect();
+        for _ in 0..50 {
+            let split = Split {
+                grain: 1,
+                threads: usize::MAX,
+            };
+            pool.parallel_for_split(0..n, split, |r| {
+                for i in r {
+                    visits[i].fetch_add(1, Ordering::Relaxed);
+                }
+            });
+        }
+        assert!(visits.iter().all(|v| v.load(Ordering::Relaxed) == 50));
+    }
+
+    #[test]
+    fn a_split_caps_its_threads_and_steals_below_the_default_grain() {
+        let pool = ThreadPool::new(8);
+        // 64 items is a quarter of the default grain, so only a finer grain can share them.
+        let n = 64usize;
+        let owners: Vec<StdAtomicU64> = (0..n).map(|_| StdAtomicU64::new(0)).collect();
+        let visits: Vec<AtomicU8> = (0..n).map(|_| AtomicU8::new(0)).collect();
+        let split = Split {
+            grain: 1,
+            threads: 3,
+        };
+        pool.parallel_for_split(0..n, split, |r| {
+            for i in r {
+                if i == 0 {
+                    std::thread::sleep(Duration::from_millis(STRAGGLE_MS));
+                }
+                owners[i].store(my_tid(), Ordering::Relaxed);
+                visits[i].fetch_add(1, Ordering::Relaxed);
+            }
+        });
+        assert!(visits.iter().all(|v| v.load(Ordering::Relaxed) == 1));
+        let mut tids: Vec<u64> = owners.iter().map(|o| o.load(Ordering::Relaxed)).collect();
+        // The sleeper's own slice is items 0..21, so others must have stolen from it.
+        let stolen = tids[1..n / 3].iter().any(|&t| t != tids[0]);
+        tids.sort_unstable();
+        tids.dedup();
+        assert!(
+            tids.len() <= 3,
+            "{} threads ran a 3-thread split",
+            tids.len()
+        );
+        assert!(
+            stolen,
+            "nothing was stolen from the sleeping thread's slice"
+        );
+    }
+
     #[test]
     fn stealing_fires_when_a_worker_is_the_straggler() {
         let n_workers = 4;

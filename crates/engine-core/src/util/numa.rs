@@ -177,6 +177,14 @@ pub fn restrict_affinity_to(_cpus: &[usize]) -> io::Result<()> {
     Ok(())
 }
 
+/// How many hardware threads share one core, from cpu0's siblings. 1 if unknown.
+pub fn threads_per_core() -> usize {
+    let siblings = "/sys/devices/system/cpu/cpu0/topology/thread_siblings_list";
+    let list = std::fs::read_to_string(siblings).ok();
+    let cpus = list.and_then(|s| parse_cpulist(s.trim()).ok());
+    cpus.map_or(1, |c| c.len().max(1))
+}
+
 /// The calling thread's current CPU affinity mask, as a CPU index list.
 ///
 /// Pair with [`restrict_affinity_to`] to bind a *pool* rather than the

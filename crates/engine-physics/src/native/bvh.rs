@@ -167,12 +167,19 @@ fn split(nodes: &mut [Node], items: &mut [Item], node_base: usize, item_base: us
     ];
     if parallel {
         let halves = halves.map(|h| Mutex::new(Some(h)));
-        par::blocks(2, 1, |r| {
-            for i in r {
-                let (n, it, nb, ib) = halves[i].lock().take().unwrap();
-                split(n, it, nb, ib);
-            }
-        });
+        par::split(
+            2,
+            par::Work {
+                grain: 1,
+                per_thread: 1,
+            },
+            |r| {
+                for i in r {
+                    let (n, it, nb, ib) = halves[i].lock().take().unwrap();
+                    split(n, it, nb, ib);
+                }
+            },
+        );
     } else {
         for (n, it, nb, ib) in halves {
             split(n, it, nb, ib);

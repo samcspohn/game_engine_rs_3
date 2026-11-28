@@ -7,7 +7,7 @@ one item you are changing, not the module to find out what exists.
 ### crates/engine-core/src/util/parallel.rs
 
 ```rust
-pub use super::my_thread_pool::BitmapTaskLayout;
+pub use super::my_thread_pool::{BitmapTaskLayout, Split};
 pub enum BackendKind
   MyPool, Rayon, RayonBroadcast, Orx
 impl BackendKind
@@ -21,6 +21,7 @@ impl Pool
   pub fn backend(&self) -> BackendKind
   pub fn num_threads(&self) -> usize
   pub fn parallel_for<F>(&self, range: Range<usize>, body: F) where F: Fn(Range<usize>) + Sync + Send,
+  pub fn parallel_for_split<F>(&self, range: Range<usize>, split: Split, body: F) where F: Fn(Range<usize>) + Sync + Send,
   pub fn spawn_background<F>(&self, f: F) where F: FnOnce() + Send + 'static,
   pub fn init(kind: BackendKind, num_threads: usize) -> bool
   pub fn init_with_options(kind: BackendKind, num_threads: usize, work_stealing: bool) -> bool
@@ -28,6 +29,7 @@ impl Pool
   pub fn is_initialized() -> bool
   pub fn num_threads() -> usize
   pub fn parallel_for<F>(range: Range<usize>, body: F) where F: Fn(Range<usize>) + Sync + Send,
+  pub fn parallel_for_split<F>(range: Range<usize>, split: Split, body: F) where F: Fn(Range<usize>) + Sync + Send,
   pub fn spawn_background<F>(f: F) where F: FnOnce() + Send + 'static,
 pub use global::parallel_for;
   pub fn bitmap_task_layout(n_words: usize) -> BitmapTaskLayout

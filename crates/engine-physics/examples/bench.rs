@@ -75,8 +75,8 @@ fn main() {
         args.bodies, args.steps, STEP
     );
     println!(
-        "{:<12} {:>9} {:>9} {:>9} {:>9} {:>9} {:>9}",
-        "backend", "insert", "mean", "p50", "p95", "max", "moved"
+        "{:<12} {:>9} {:>9} {:>9} {:>9} {:>9} {:>9} {:>9}",
+        "backend", "insert", "mean", "settled", "p50", "p95", "max", "moved"
     );
     for backend in backends() {
         if args.backend.as_deref().is_some_and(|n| n != backend.name) {
@@ -99,13 +99,17 @@ fn main() {
         }
         std::hint::black_box(sink);
         let mean = steps.iter().sum::<Duration>() / args.steps;
+        // Note: the last quarter, once the pile has landed and contacts peak.
+        let last = &steps[steps.len() * 3 / 4..];
+        let settled = last.iter().sum::<Duration>() / last.len().max(1) as u32;
         steps.sort();
         let at = |q: f32| ms(steps[((steps.len() - 1) as f32 * q) as usize]);
         println!(
-            "{:<12} {:>7.1}ms {:>7.3}ms {:>7.3}ms {:>7.3}ms {:>7.3}ms {:>7.3}ms",
+            "{:<12} {:>7.1}ms {:>7.3}ms {:>7.3}ms {:>7.3}ms {:>7.3}ms {:>7.3}ms {:>7.3}ms",
             backend.name,
             ms(insert),
             ms(mean),
+            ms(settled),
             at(0.5),
             at(0.95),
             at(1.0),

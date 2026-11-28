@@ -7,6 +7,10 @@ one item you are changing, not the module to find out what exists.
 ### crates/engine-core/src/util/my_thread_pool.rs
 
 ```rust
+pub struct Split
+  pub grain: usize, pub threads: usize
+impl Split
+pub const DEFAULT: Split = Split
 impl PaddedCursor
 pub struct ThreadPool
 impl ThreadPool
@@ -17,6 +21,7 @@ impl ThreadPool
   pub fn background_cap(&self) -> usize
   pub fn idle_workers(&self) -> usize
   pub fn parallel_for<F>(&self, range: Range<usize>, body: F) where F: Fn(Range<usize>) + Sync + Send,
+  pub fn parallel_for_split<F>(&self, range: Range<usize>, split: Split, body: F) where F: Fn(Range<usize>) + Sync + Send,
   pub fn spawn_background<F>(&self, f: F) where F: FnOnce() + Send + 'static,
 impl Drop for ThreadPool
 pub fn init(n_threads: usize) -> bool
@@ -24,6 +29,7 @@ pub fn init_with_options(n_threads: usize, work_stealing: bool) -> bool
 pub fn pool() -> &'static ThreadPool
 pub fn is_initialized() -> bool
 pub fn parallel_for<F>(range: Range<usize>, body: F) where F: Fn(Range<usize>) + Sync + Send,
+pub fn parallel_for_split<F>(range: Range<usize>, split: super::Split, body: F) where F: Fn(Range<usize>) + Sync + Send,
 pub fn spawn_background<F>(f: F) where F: FnOnce() + Send + 'static,
 pub use global::parallel_for;
 pub struct BitmapTaskLayout

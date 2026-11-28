@@ -18,9 +18,6 @@ const RESTITUTION_THRESHOLD: f32 = 1.0;
 const MAX_ROTATION: f32 = 0.25 * PI;
 /// Constraints that didn't get one of these colors are solved on one thread.
 const MAX_COLORS: usize = 64;
-/// Constraints, then bodies, handed to a thread at a time.
-const BLOCK: usize = 16;
-const BODY_BLOCK: usize = 512;
 
 #[derive(Clone, Copy)]
 struct Soft {
@@ -165,7 +162,14 @@ impl Constraint {
 }
 
 /// Moves every body in `awake` through one step of `dt`, and stores each contact's impulses for the next.
+/// Buffers kept from step to step so they aren't reallocated.
+#[derive(Default)]
+pub(super) struct Scratch {
+    constraints: Vec<Constraint>,
+}
+
 pub(super) fn solve(
+    scratch: &mut Scratch,
     bodies: &mut [Body],
     awake: &[u32],
     contacts: &mut [Contact],
@@ -188,13 +192,13 @@ pub(super) fn solve(
         angular_damping: 1.0,
     };
     let body = |k: usize| (k > 0).then(|| &bodies[awake[k - 1] as usize]);
-    let mut vel = par::fill(n, BODY_BLOCK, |k| {
+    let mut vel = par::fill(n, par::BODIES, |k| {
         body(k).map_or(Vel::default(), |b| Vel {
             v: b.velocity,
             w: b.spin,
         })
     });
-    let mut motion = par::fill(n, BODY_BLOCK, |k| {
+    let mut motion = par::fill(n, par::BODIES, |k| {
         body(k).map_or(still, |b| Motion {
             gravity: b.kind == BodyKind::Dynamic && b.inv_mass > 0.0,
             moves: true,
@@ -203,8 +207,8 @@ pub(super) fn solve(
             ..still
         })
     });
-    let inv_mass = par::fill(n, BODY_BLOCK, |k| body(k).map_or(0.0, |b| b.inv_mass));
-    let inv_i = par::fill(n, BODY_BLOCK, |k| {
+    let inv_mass = par::fill(n, par::BODIES, |k| body(k).map_or(0.0, |b| b.inv_mass));
+    let inv_i = par::fill(n, par::BODIES, |k| {
         body(k).map_or(Mat3::ZERO, |b| {
             let r = Mat3::from_quat(b.rotation);
             r * Mat3::from_diagonal(b.inv_inertia) * r.transpose()
@@ -214,7 +218,8 @@ pub(super) fn solve(
     let soft = Soft::new(hertz, DAMPING_RATIO, h);
     let fixed_soft = Soft::new(2.0 * hertz, DAMPING_RATIO, h);
     let (order, colors) = color(contacts, &slot, &inv_mass);
-    let mut cs = par::fill(order.len(), BLOCK, |k| {
+    let cs = &mut scratch.constraints;
+    par::fill_into(cs, order.len(), par::CONSTRAINTS, |k| {
         let c = &contacts[order[k] as usize];
         let (a, b) = (slot[c.a as usize], slot[c.b as usize]);
         let ends = Ends {
@@ -229,10 +234,10 @@ pub(super) fn solve(
     let inv_h = 1.0 / h;
     let vs = Shared::new(&mut vel);
     for _ in 0..SUBSTEPS {
-        par::blocks(n, BODY_BLOCK, |r| {
+        par::split(n, par::BODIES, |r| {
             for k in r.filter(|&k| motion[k].gravity) {
                 let m = &motion[k];
-                // SAFETY: each body is in one block.
+                // SAFETY: the pool hands out each body once.
                 let v = unsafe { vs.get(k) };
                 v.v = v.v * m.linear_damping + gravity * h;
                 v.w *= m.angular_damping;
@@ -242,14 +247,12 @@ pub(super) fn solve(
                 }
             }
         });
-        each_color(&mut cs, &colors, |c| warm_start(c, &vs));
-        each_color(&mut cs, &colors, |c| {
-            solve_contact(c, &vs, &motion, inv_h, true)
-        });
+        each_color(cs, &colors, |c| warm_start(c, &vs));
+        each_color(cs, &colors, |c| solve_contact(c, &vs, &motion, inv_h, true));
         let ms = Shared::new(&mut motion);
-        par::blocks(n, BODY_BLOCK, |r| {
+        par::split(n, par::BODIES, |r| {
             for k in r {
-                // SAFETY: each body is in one block.
+                // SAFETY: the pool hands out each body once.
                 let (m, v) = unsafe { (ms.get(k), vs.read(k)) };
                 if m.moves {
                     m.dp += v.v * h;
@@ -258,13 +261,13 @@ pub(super) fn solve(
                 }
             }
         });
-        each_color(&mut cs, &colors, |c| {
+        each_color(cs, &colors, |c| {
             solve_contact(c, &vs, &motion, inv_h, false)
         });
     }
-    each_color(&mut cs, &colors, |c| restitution(c, &vs));
+    each_color(cs, &colors, |c| restitution(c, &vs));
     let out = Shared::new(contacts);
-    par::blocks(cs.len(), BLOCK, |r| {
+    par::split(cs.len(), par::CONSTRAINTS, |r| {
         for k in r {
             let c = &cs[k];
             // SAFETY: `order` lists each contact once.
@@ -277,7 +280,7 @@ pub(super) fn solve(
         }
     });
     let bs = Shared::new(bodies);
-    par::blocks(awake.len(), BODY_BLOCK, |r| {
+    par::split(awake.len(), par::BODIES, |r| {
         for k in r {
             // SAFETY: `awake` lists each body once.
             let b = unsafe { bs.get(awake[k] as usize) };
@@ -341,14 +344,14 @@ fn each_color(
         let base = r.start;
         let run = |b: Range<usize>| {
             for i in b {
-                // SAFETY: each constraint is in one block.
+                // SAFETY: the pool hands out each constraint once.
                 f(unsafe { shared.get(base + i) });
             }
         };
         if k == MAX_COLORS {
             run(0..r.len());
         } else {
-            par::blocks(r.len(), BLOCK, run);
+            par::split(r.len(), par::CONSTRAINTS, run);
         }
     }
 }

@@ -105,8 +105,8 @@ in-game trace once the 10,000 boxes have settled:
 
 32 is the default because it was the fastest here. 64 gained nothing.
 
-Writing poses back to engine transforms costs about 1 ms a frame for 10,000
-moving bodies, and reading them out of rapier is under 0.1 ms of that.
+Writing poses back to engine transforms costs about 0.6 ms a frame for 10,000
+moving bodies, on either backend. See Threads below.
 
 ## The native backend
 
@@ -142,11 +142,13 @@ moved to 3D.
 
 ### Threads
 
-`native` runs on the engine's own pool, not a pool of its own.
+`native` runs on the engine's own pool, not a pool of its own. It uses the
+pool's own splitter, so each thread gets one contiguous share of a dispatch
+and steals only once it runs out ([thread-pool](thread-pool.md#split)).
 
-- **Contacts.** Each thread takes a block of awake tree items, queries both
-  trees and builds the contacts. The blocks are joined in order, so the
-  contact list is the same on any number of threads.
+- **Contacts.** Each thread queries both trees for its share of the awake
+  tree items and builds the contacts. The shares are joined in order, so
+  the contact list is the same on any number of threads.
 - **Solver.** Contacts are colored first, so that no two of one color share
   a moving body. A color's contacts are then solved in parallel with no
   locks. A fixed or kinematic end is never written, so many contacts can
@@ -155,30 +157,94 @@ moved to 3D.
   count, and a test checks two runs match.
 - **The rest.** The tree build splits its two halves across threads, and
   the warm-start cache is split into 64 shards that rebuild in parallel.
-  Joining islands is still on one thread.
+  Islands are joined with a lock-free union-find that always links the
+  larger root under the smaller. So each island's root is its smallest
+  body, on any number of threads. Coloring is still on one thread.
 
-`ENGINE_PHYSICS_THREADS` caps how many pool threads one dispatch takes, and
-defaults to 32 as it does for rapier. A step makes about 200 dispatches, and
-each waits for every thread it took. Taking all 128 threads of the engine's
-pool meant one preempted thread often stalled a step for tens of ms. So
-threads take blocks from a shared counter instead of being given a fixed
-share.
+The solver numbers its bodies in the awake tree's order, and contacts come
+out of the tree in that order too. So share `k` of every color and share
+`k` of the body passes cover about the same bodies. The pool gives share
+`k` to the same worker on back-to-back dispatches, so those bodies stay in
+that worker's cache for all 12 solver passes of a step.
+
+A dispatch recruits one thread per chunk of work, so a small loop uses a
+few threads and a big one uses many. A chunk is 32 constraints, 256 bodies
+or 32 tree leaves. A loop of one chunk or less runs on the calling thread.
+Smaller chunks were no faster, and every larger chunk tried was slower at
+every pile size. The pool's default grain of 256 was too coarse to steal
+from, so a thread steals 8 constraints, 64 bodies or 16 leaves at a time.
+
+`ENGINE_PHYSICS_THREADS` caps the recruits. It defaults to one thread per
+core, so 64 on this machine, because a core's second thread made every pile
+slower. In the bench on one node, the settled pile takes this long:
+
+| Bodies | 16 threads | 32 | 64 | 96 | 127 |
+|---|---|---|---|---|---|
+| 10,000 | 9.7 ms | 7.9 ms | 7.3 ms | 8.1 ms | 8.3 ms |
+| 20,000 | 19.3 ms | 14.4 ms | 13.3 ms | 14.0 ms | 14.5 ms |
+| 40,000 | 45.0 ms | 33.7 ms | 31.0 ms | 32.4 ms | 43.5 ms |
+| 80,000 | 81.3 ms | 58.7 ms | 51.9 ms | 54.1 ms | 68.4 ms |
+
+So the best thread count doesn't grow with the pile. 64 is best at every
+size, and 32 is within 15% of it. The step grows about linearly with the
+pile, and adding threads past 32 barely helps, for two reasons.
+
+- **Memory.** A constraint is about 900 bytes, because it always holds 4
+  points of 3 rows each. At 80,000 bodies that is about 160 MB, read 13
+  times a step. The solver passes stop speeding up at about 32 threads.
+- **One-thread phases.** Coloring, the top splits of the tree build, the
+  awake list and the island assignment still run on one thread. At 80,000
+  bodies they are about 7 ms of a 52 ms step.
+
+Three fixes found while testing scaling. Each step used to unmap the
+constraint buffer and fault it back in, about 5 ms at 40,000 bodies, so the
+constraints and contacts now keep their buffers between steps. Joining
+islands on one thread took 3 ms at 40,000 bodies. And the wake scan and
+the moved list are parallel now.
+
+The write-back to engine transforms runs in parallel too. It uses the same
+split of slots as the engine's component sweep, so each pose is written by
+the thread that sweeps that entity. Each task reads a parent's global pose
+once, because every box under one parent would otherwise queue on that
+parent's lock. It runs every frame, so with no moved bodies it
+returns at once, and under 1,024 poses it stays on one thread. A dispatch
+over every task of a 1M-entity world cost the frame more than that.
 
 In the game, once 10,000 boxes have settled:
 
-| Backend | Step | Lowest FPS reading |
-|---|---|---|
-| `native`, 16 threads | 17.4 ms | 14 |
-| `native`, 32 threads | 12.2 ms | 744 |
-| `native`, 64 threads | 10.7 ms | 1055 |
-| `native`, 96 threads | 11.2 ms | 824 |
-| `native`, 128 threads | 15–63 ms | 2 |
-| `rapier`, 32 threads | 6.6 ms | 2102 |
+| Backend | Step | Write-back | Lowest FPS reading |
+|---|---|---|---|
+| `native`, blocks from a shared counter | 12.2 ms | 0.94 ms | 744 |
+| `native`, the pool's splitter | 10.5 ms | 0.94 ms | 1169 |
+| `native`, bodies in tree order | 10.1 ms | 1.43 ms | 1171 |
+| `native`, parallel write-back | 10.1 ms | 0.56 ms | 1304 |
+| `rapier` | 6.2 ms | 0.60 ms | 2421 |
+
+All rows use 32 threads. The write-back rose with tree order because the
+poses then came out of slot order, until the write-back grouped them by
+slot.
+
+### Stalls on all 128 threads
+
+At first, all 128 threads made a step take 45–190 ms, with frames near
+1 FPS. Two things caused it, and both are fixed.
+
+- **Late workers.** A dispatch waited for every worker it claimed. With
+  128 workers on 128 CPUs, the desktop's other processes kept one of them
+  off its CPU for about 3 ms, and every dispatch paid that. The pool now
+  takes back a claimed worker that hasn't started
+  ([thread-pool](thread-pool.md#late-workers)).
+- **A lock in `collect`.** Each chunk pushed its output under one mutex,
+  and at 128 threads every worker slept on it 6–12 times a step. Chunks now
+  claim a slot with an atomic counter.
+
+In the game at 10,000 boxes, 128 threads still gives frames near 10 FPS at
+worst, while 64 gives a step of 8–9 ms and FPS readings above 1,500.
 
 The bench isn't confined to one socket the way the engine is, and memory
 shared across the two sockets made it scale badly. Run it under `numactl
---cpunodebind=0 --membind=0` to compare. There, 10,000 boxes take 51 ms on
-one thread, 11.4 ms on 8 and 7.4 ms on 64.
+--cpunodebind=0 --membind=0` to compare. Its `settled` column is the mean of
+the last quarter of the steps, once the pile has landed and contacts peak.
 
 Rapier's pile falls asleep after about 30 s in the game. The native pile
 doesn't. By step 800, about 300 of its boxes are still sliding and tumbling

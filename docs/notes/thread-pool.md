@@ -49,3 +49,45 @@ under `engine-core::util` but are no longer wired into the engine's
 `parallel_for` callsites — they remain as references for the next iteration
 that wants pinning + NUMA placement.
 
+
+## Split
+
+`parallel_for_split(range, Split { grain, threads }, body)` is
+`parallel_for` with two knobs, for work whose items are much heavier than a
+transform's.
+
+- **`grain`** is the smallest range an owner claims from its share, and so
+  the finest a thief can take. The default is 256. A share smaller than the
+  grain is claimed whole, so nothing in it can be stolen.
+- **`threads`** caps the participants, the caller included.
+
+Slice `k` still goes to the `k`-th lowest idle worker, so back-to-back
+dispatches with the same split keep each worker on the same items. The
+rayon and orx backends honour only `threads`. Physics uses it for its solver
+passes ([physics](physics.md#threads)).
+
+## Late workers
+
+A dispatch used to wait for every worker it claimed, even after the work
+was done. A claimed worker that the OS kept off its CPU then stalled the
+whole dispatch for a time slice, about 3 ms. That happens whenever a
+dispatch claims every CPU of the node, because the desktop's other
+processes need some of them.
+
+A worker now takes its assignment from its mailbox with a CAS. If the
+dispatcher's own sweep found no work left and members still haven't
+finished after `REVOKE_SPINS`, about 1 ms of spinning, it walks the wake
+tree and CASes back each assignment not yet taken. It wakes that worker's
+children in its place and runs the worker's slice itself. This only happens
+with stealing on, because only then has the sweep drained every other
+cursor.
+
+Two first tries cost the 1M-shape scene about 10% of its frame rate.
+
+- **Waiting 20 µs.** A parked worker often takes longer than that to wake.
+  So the dispatcher took back workers that were about to start, and ran
+  their whole subtrees on its own thread.
+- **Reading the clock while waiting.** Calling `Instant::now()` in the
+  barrier loop slowed `sim_update` from about 200 to 260–300 µs in most
+  runs, even when nothing was ever taken back. Counting spins instead costs
+  nothing.

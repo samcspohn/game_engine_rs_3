@@ -39,7 +39,7 @@ use std::sync::OnceLock;
 
 use super::my_thread_pool;
 
-pub use super::my_thread_pool::BitmapTaskLayout;
+pub use super::my_thread_pool::{BitmapTaskLayout, Split};
 
 // ─────────────────────────────────────────────────────────────────────────
 // Backend selection
@@ -195,15 +195,26 @@ impl Pool {
     where
         F: Fn(Range<usize>) + Sync + Send,
     {
+        self.parallel_for_split(range, Split::DEFAULT, body)
+    }
+
+    /// [`parallel_for`](Self::parallel_for) with a claim grain and a
+    /// participant cap. Note: the chunked backends honour only the cap,
+    /// since they have no cursors to claim from.
+    pub fn parallel_for_split<F>(&self, range: Range<usize>, split: Split, body: F)
+    where
+        F: Fn(Range<usize>) + Sync + Send,
+    {
         let total = range.end.saturating_sub(range.start);
         if total == 0 {
             return;
         }
+        let threads = split.threads.min(self.num_threads()).max(1);
         match self {
-            Pool::MyPool(p) => p.parallel_for(range, body),
+            Pool::MyPool(p) => p.parallel_for_split(range, split, body),
             Pool::Rayon(p) => {
                 use rayon::prelude::*;
-                let n_tasks = chunk_count(total, p.current_num_threads());
+                let n_tasks = chunk_count(total, threads);
                 let start = range.start;
                 p.install(|| {
                     (0..n_tasks).into_par_iter().for_each(|k| {
@@ -217,9 +228,12 @@ impl Pool {
                 // per-thread id. This is what preserves cross-dispatch
                 // cache/NUMA affinity. Threads whose chunk is empty
                 // (total < num_threads) return immediately.
-                let n_tasks = p.current_num_threads();
+                let n_tasks = threads;
                 let start = range.start;
                 p.broadcast(|ctx: rayon::BroadcastContext<'_>| {
+                    if ctx.index() >= n_tasks {
+                        return;
+                    }
                     let r = chunk_range(start, total, ctx.index(), n_tasks);
                     if !r.is_empty() {
                         body(r);
@@ -228,7 +242,7 @@ impl Pool {
             }
             Pool::Orx { pool } => {
                 use orx_parallel::*;
-                let n_tasks = chunk_count(total, pool.current_num_threads());
+                let n_tasks = chunk_count(total, threads);
                 let start = range.start;
                 (0..n_tasks)
                     .into_par()
@@ -319,6 +333,14 @@ pub mod global {
         F: Fn(Range<usize>) + Sync + Send,
     {
         pool().parallel_for(range, body)
+    }
+
+    #[inline]
+    pub fn parallel_for_split<F>(range: Range<usize>, split: Split, body: F)
+    where
+        F: Fn(Range<usize>) + Sync + Send,
+    {
+        pool().parallel_for_split(range, split, body)
     }
 
     /// Fire-and-forget background task on the global pool (see

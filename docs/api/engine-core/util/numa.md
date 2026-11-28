@@ -21,6 +21,7 @@ impl NumaTopology
   pub fn gpu_numa_node() -> Option<u32>
   pub fn restrict_affinity_to(cpus: &[usize]) -> io::Result<()>
   pub fn restrict_affinity_to(_cpus: &[usize]) -> io::Result<()>
+  pub fn threads_per_core() -> usize
   pub fn current_affinity() -> io::Result<Vec<usize>>
   pub fn current_affinity() -> io::Result<Vec<usize>>
 ```

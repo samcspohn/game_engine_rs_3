@@ -16,7 +16,9 @@
 - physics: a collider on a child entity isn't merged into its parent's body
 - physics: no interpolation between fixed steps
 - physics: `rapier-parallel` runs on a rayon pool of its own, not the engine's
-- physics: `native` joins islands on one thread
+- physics: `native` colors contacts and splits the tree's top levels on one thread
+- physics: a `native` constraint always holds 4 points, so the solver is memory-bound past 32 threads
+- physics: the write-back gathers and groups moved poses on one thread
 - physics: the `native` 10,000-box pile never sleeps, while rapier's sleeps after about 30 s
 
 ## Put off
