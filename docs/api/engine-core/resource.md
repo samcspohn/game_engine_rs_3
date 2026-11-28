@@ -9,7 +9,8 @@ one item you are changing, not the module to find out what exists.
 ```rust
 pub trait Resource: Export + Default + Clone + Send + Sync + 'static
   AssetRef::Resource(id)
-pub struct ResId(pub u32);
+pub struct ResId(std::num::NonZeroU32);
+impl ResId
 pub struct Res<T>
 impl Clone for Res<T>
 impl Copy for Res<T> {}

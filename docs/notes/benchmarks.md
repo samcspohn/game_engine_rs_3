@@ -67,6 +67,26 @@ Three counters make the claim testable rather than visual:
 `refits` (scrollbar re-fits), each asserted to stay flat over 100 idle
 frames.
 
+## Per-entity component cost
+
+A component's `update` runs a million times a frame in `--shapes 1000000`, so
+a few bytes or an inlined slow path shows up in FPS. When `Rotator` gained a
+`Spin` resource, `sim_update` went from 205 to 320 µs and the culled-away
+frame from ~2230 to ~1750 FPS. Measured 2026-11-27 with
+`ENGINE_CULL_AWAY=1 ENGINE_NUM_THREADS=128`:
+
+| change | `sim_update` | FPS |
+|---|---|---|
+| editor branch, 4-byte `Rotator` | 205 µs | ~2230 |
+| `Spin` added, the resource read inlined | 320 µs | ~1750 |
+| plain spin back on `from_rotation_y` | 295 µs | ~1850 |
+| the `Res::with` branch `#[cold]`, out of line | 215 µs | ~2175 |
+| `ResId` non-zero, so `Option<Res>` is 4 bytes | 215 µs | ~2200 |
+
+Padding the old `Rotator` to 8, 12 and 16 bytes cost 0, 12 and 30 µs. Size
+matters less than keeping the hot loop's code small. The resource read takes a
+`RwLock`, and inlining it slowed every rotator, including those without a spin.
+
 ## Spawning and names
 
 `cargo run -p engine-core --example spawn_bench --release [filter]` times

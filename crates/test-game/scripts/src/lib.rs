@@ -53,14 +53,19 @@ impl Default for Rotator {
 
 impl Component for Rotator {
     fn update(&mut self, dt: f32, transform: &Transform, _w: &World) {
-        let (axis, speed) = match self.spin {
-            Some(s) => s.with(|s| (s.axis.normalize_or_zero(), s.speed * self.rate)),
-            None => (Vec3::Y, self.speed),
+        let by = match self.spin {
+            None => Quat::from_rotation_y(self.speed * dt),
+            Some(spin) => spun(spin, self.rate * dt),
         };
-        transform
-            .lock()
-            .rotate_by(Quat::from_axis_angle(axis, speed * dt));
+        transform.lock().rotate_by(by);
     }
+}
+
+// Note: inlined, the resource read slowed every plain Rotator too (see benchmarks.md).
+#[cold]
+#[inline(never)]
+fn spun(spin: Res<Spin>, by: f32) -> Quat {
+    spin.with(|s| Quat::from_axis_angle(s.axis.normalize_or_zero(), s.speed * by))
 }
 
 engine::declare_scripts!(Rotator; resources: Spin);

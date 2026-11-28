@@ -39,7 +39,17 @@ pub trait Resource: Export + Default + Clone + Send + Sync + 'static {
 
 /// A resource of any type: what an [`AssetRef`] holds.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub struct ResId(pub u32);
+pub struct ResId(std::num::NonZeroU32);
+
+// Note: non-zero so an `Option<Res<T>>` field costs 4 bytes, not 8.
+impl ResId {
+    fn new(index: usize) -> Self {
+        Self(std::num::NonZeroU32::new(index as u32 + 1).unwrap())
+    }
+    fn index(self) -> usize {
+        self.0.get() as usize - 1
+    }
+}
 
 /// A resource of type `T`. Deduplicated by path, so two handles to one file
 /// read and edit the same value.
@@ -162,7 +172,7 @@ pub fn request(name: &str, path: &Path) -> Option<ResId> {
     let kind = {
         let state = STATE.read();
         if let Some(i) = state.entries.iter().position(|e| e.path == path) {
-            return Some(ResId(i as u32));
+            return Some(ResId::new(i));
         }
         *state.kinds.iter().find(|k| k.name == name)?
     };
@@ -181,7 +191,7 @@ pub fn request(name: &str, path: &Path) -> Option<ResId> {
     };
     let mut state = STATE.write();
     if let Some(i) = state.entries.iter().position(|e| e.path == path) {
-        return Some(ResId(i as u32));
+        return Some(ResId::new(i));
     }
     state.entries.push(Entry {
         path: path.to_path_buf(),
@@ -191,7 +201,7 @@ pub fn request(name: &str, path: &Path) -> Option<ResId> {
         read,
         edited: kind.edited,
     });
-    Some(ResId(state.entries.len() as u32 - 1))
+    Some(ResId::new(state.entries.len() - 1))
 }
 
 fn fail(path: &Path, e: &str) -> bool {
@@ -200,22 +210,22 @@ fn fail(path: &Path, e: &str) -> bool {
 }
 
 pub fn path_of(id: ResId) -> Option<PathBuf> {
-    Some(STATE.read().entries.get(id.0 as usize)?.path.clone())
+    Some(STATE.read().entries.get(id.index())?.path.clone())
 }
 
 /// The type `id` was requested as.
 pub fn name_of(id: ResId) -> &'static str {
-    STATE.read().entries[id.0 as usize].name
+    STATE.read().entries[id.index()].name
 }
 
 pub fn version(id: ResId) -> u64 {
-    STATE.read().entries[id.0 as usize].version
+    STATE.read().entries[id.index()].version
 }
 
 /// Read `id` through its exported properties. Runs under the registry's
 /// lock, so `f` must not request a resource.
 pub fn read<R>(id: ResId, f: impl FnOnce(&dyn Export) -> R) -> R {
-    f(STATE.read().entries[id.0 as usize].value.export_ref())
+    f(STATE.read().entries[id.index()].value.export_ref())
 }
 
 /// Change `id` through its exported properties, and bump its version.
@@ -223,7 +233,7 @@ pub fn read<R>(id: ResId, f: impl FnOnce(&dyn Export) -> R) -> R {
 pub fn edit<R>(id: ResId, f: impl FnOnce(&mut dyn Export, &Transform) -> R) -> R {
     let (out, edited) = {
         let mut state = STATE.write();
-        let e = &mut state.entries[id.0 as usize];
+        let e = &mut state.entries[id.index()];
         e.version += 1;
         (f(e.value.export(), &transform::detached()), e.edited)
     };
@@ -235,7 +245,7 @@ pub fn edit<R>(id: ResId, f: impl FnOnce(&mut dyn Export, &Transform) -> R) -> R
 pub fn save(id: ResId) -> Result<(), String> {
     let (path, text) = {
         let state = STATE.read();
-        let e = &state.entries[id.0 as usize];
+        let e = &state.entries[id.index()];
         if !e.read {
             return Err(format!(
                 "{} did not read, so saving would overwrite it",
@@ -288,7 +298,7 @@ impl<T: Resource> Res<T> {
     /// Read the value. Under the registry's lock, as [`read`] is.
     pub fn with<R>(self, f: impl FnOnce(&T) -> R) -> R {
         let state = STATE.read();
-        let any = state.entries[self.id.0 as usize].value.any();
+        let any = state.entries[self.id.index()].value.any();
         f(any.downcast_ref().expect("a Res<T> is only minted for a T"))
     }
 }

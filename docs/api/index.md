@@ -33,7 +33,7 @@ inside it.
 | `engine-core::project` | [engine-core/project.md](engine-core/project.md) | 134 | `Settings` |
 | `engine-core::reflect` | [engine-core/reflect.md](engine-core/reflect.md) | 302 | `AssetKind`, `AssetRef`, `Export`, `Exportable`, `PropertyInfo`, `Value`, `ValueKind` |
 | `engine-core::registry` | [engine-core/registry.md](engine-core/registry.md) | 263 | `Index`, `Registry` |
-| `engine-core::resource` | [engine-core/resource.md](engine-core/resource.md) | 347 | `Res`, `ResId`, `Resource` |
+| `engine-core::resource` | [engine-core/resource.md](engine-core/resource.md) | 353 | `Res`, `ResId`, `Resource` |
 | `engine-core::scene_asset` | [engine-core/scene_asset.md](engine-core/scene_asset.md) | 338 | `BaseNode`, `MeshRendererProxy`, `SceneId`, `SceneLoadState`, `SceneTemplate` |
 | `engine-core::scene_file` | [engine-core/scene_file.md](engine-core/scene_file.md) | 256 | `Snapshot` |
 | `engine-core::script` | [engine-core/script.md](engine-core/script.md) | 178 | `ComponentType`, `Prototype` |
