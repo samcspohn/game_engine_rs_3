@@ -24,7 +24,7 @@ inside it.
 | `engine-core::component` | [engine-core/component.md](engine-core/component.md) | 1225 | `Component`, `ComponentRef`, `ComponentRegistry`, `ComponentStorage`, `Entity`, `EntityMut`, `EntityRef`, `EntityView`, `System`, `World` |
 | `engine-core::mesh` | [engine-core/mesh.md](engine-core/mesh.md) | 223 | `Aabb`, `Mesh`, `Vertex` |
 | `engine-core::transform` | [engine-core/transform.md](engine-core/transform.md) | 1308 | `Children`, `Dirty`, `Lookup`, `Name`, `Path`, `PerfCounter`, `PerfCounterDisplay`, `StaticPerfCounters`, `Symbol`, `Transform`, `TransformGuard`, `TransformHierarchy`, `WorldId`, `_Transform` |
-| `engine-core::util` | [engine-core/util/index.md](engine-core/util/index.md) | 720 | `Avail`, `BackendKind`, `BitmapTaskLayout`, `Config`, `Container`, `DispatchTiming`, `MempolicyGuard`, `NumaNode`, `NumaTopology`, `Pool`, `PoolConfig`, `Scope`, `SegStorage`, `Split`, +2 more |
+| `engine-core::util` | [engine-core/util/index.md](engine-core/util/index.md) | 725 | `Avail`, `BackendKind`, `BitmapTaskLayout`, `Config`, `Container`, `DispatchTiming`, `MempolicyGuard`, `NumaNode`, `NumaTopology`, `Pool`, `PoolConfig`, `Scope`, `SegStorage`, `Split`, +2 more |
 | `engine-core::asset` | [engine-core/asset.md](engine-core/asset.md) | 440 | `AssetRegistry`, `MeshBounds`, `MeshId`, `MeshSlot` |
 | `engine-core::asset_type` | [engine-core/asset_type.md](engine-core/asset_type.md) | 152 | `AssetType` |
 | `engine-core::inherit` | [engine-core/inherit.md](engine-core/inherit.md) | 186 | `Edit`, `SceneInstance` |

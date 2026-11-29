@@ -80,7 +80,8 @@ fn main() {
         Err(_) => std::thread::available_parallelism().map_or(1, |n| n.get()),
     };
     // Note: pinned like the engine's pool, so the numbers match the game.
-    let cpus = numa::current_affinity().expect("read the cpu affinity");
+    let mut cpus = numa::current_affinity().expect("read the cpu affinity");
+    numa::cores_first(&mut cpus);
     global::init_pinned(BackendKind::from_env(), threads.max(2) - 1, &cpus);
     println!("engine pool: {} threads", global::num_threads());
     println!(

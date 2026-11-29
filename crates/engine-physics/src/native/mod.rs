@@ -799,7 +799,7 @@ mod tests {
     }
 
     /// Note: holds a lock, because the pool takes one outside thread at a time.
-    fn lock() -> parking_lot::MutexGuard<'static, ()> {
+    pub(super) fn lock() -> parking_lot::MutexGuard<'static, ()> {
         static ONE: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
         let lock = ONE.lock();
         let _ = global::init(BackendKind::MyPool, 4);

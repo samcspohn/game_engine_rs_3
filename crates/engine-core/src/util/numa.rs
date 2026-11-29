@@ -185,6 +185,18 @@ pub fn threads_per_core() -> usize {
     cpus.map_or(1, |c| c.len().max(1))
 }
 
+/// Puts every core's first thread before any core's second, and keeps the order otherwise.
+/// Note: so a dispatch of one thread per core lands on separate cores, on every node.
+pub fn cores_first(cpus: &mut [usize]) {
+    cpus.sort_by_key(|&cpu| {
+        let siblings = format!("/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list");
+        let list = std::fs::read_to_string(siblings).ok();
+        let list = list.and_then(|s| parse_cpulist(s.trim()).ok());
+        list.and_then(|l| l.iter().position(|&c| c == cpu))
+            .unwrap_or(0)
+    });
+}
+
 /// The calling thread's current CPU affinity mask, as a CPU index list.
 ///
 /// Pair with [`restrict_affinity_to`] to bind a *pool* rather than the
@@ -265,5 +277,23 @@ mod tests {
         assert_eq!(t.num_nodes(), 1);
         assert_eq!(t.node_of_cpu(2), Some(0));
         assert_eq!(t.node_of_cpu(99), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cores_first_puts_no_cores_second_thread_before_another_cores_first() {
+        let mut cpus = current_affinity().unwrap();
+        // Note: reversed, because the kernel's order is already cores first on some machines.
+        cpus.reverse();
+        cores_first(&mut cpus);
+        let first_of_core = |cpu: usize| {
+            let path = format!("/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list");
+            parse_cpulist(std::fs::read_to_string(path).unwrap().trim()).unwrap()[0] == cpu
+        };
+        let firsts = cpus.iter().take_while(|&&c| first_of_core(c)).count();
+        assert!(
+            cpus[firsts..].iter().all(|&c| !first_of_core(c)),
+            "{cpus:?}"
+        );
     }
 }

@@ -1,6 +1,6 @@
 # engine-core::util
 
-`engine-core::util` is ~2635 tokens of signatures — too many to load whole.
+`engine-core::util` is ~2645 tokens of signatures — too many to load whole.
 Each file below is one part of it; open only the ones you need.
 
 | Module | Digest | ~tok | Public symbols |
@@ -9,7 +9,7 @@ Each file below is one part of it; open only the ones you need.
 | `engine-core::util::container` | [container.md](container.md) | 173 | `Container`, `commit()`, `for_each()`, `insert()`, `len()`, `remove()` |
 | `engine-core::util::mod` | [mod.md](mod.md) | 83 | `get_chunk_size()` |
 | `engine-core::util::my_thread_pool` | [my_thread_pool.md](my_thread_pool.md) | 440 | `BitmapTaskLayout`, `Split`, `ThreadPool`, `background_cap()`, `bitmap_task_layout()`, `idle_workers()`, `init()`, `init_with_options()`, `is_initialized()`, `num_threads()`, `parallel_for()`, `parallel_for_split()`, `pinned()`, `pool()`, `spawn_background()`, `with_options()`, `work_stealing()` |
-| `engine-core::util::numa` | [numa.md](numa.md) | 240 | `NumaNode`, `NumaTopology`, `cpus_of_node()`, `current_affinity()`, `detect()`, `gpu_numa_node()`, `node_of_cpu()`, `nodes()`, `num_nodes()`, `restrict_affinity_to()`, `single_node()`, `threads_per_core()` |
+| `engine-core::util::numa` | [numa.md](numa.md) | 250 | `NumaNode`, `NumaTopology`, `cores_first()`, `cpus_of_node()`, `current_affinity()`, `detect()`, `gpu_numa_node()`, `node_of_cpu()`, `nodes()`, `num_nodes()`, `restrict_affinity_to()`, `single_node()`, `threads_per_core()` |
 | `engine-core::util::numa_mem` | [numa_mem.md](numa_mem.md) | 266 | `MempolicyGuard`, `bind_to_node()`, `mbind_policy_to_node()`, `mbind_to_node()`, `page_residency()`, `page_size()`, `verify_residency_single_node()` |
 | `engine-core::util::numa_pool` | [numa_pool.md](numa_pool.md) | 568 | `Config`, `Scope`, `ThreadPool`, `init()`, `init_threads()`, `is_initialized()`, `join()`, `num_threads()`, `parallel_for()`, `parallel_for_grain()`, `parallel_for_static()`, `pool()`, `run()`, `scope()`, `spawn()`, `spawn_background()`, `with_config()`, `with_threads()` |
 | `engine-core::util::parallel` | [parallel.md](parallel.md) | 475 | `BackendKind`, `Pool`, `backend()`, `bitmap_task_layout()`, `from_env()`, `init()`, `init_pinned()`, `init_with_options()`, `is_initialized()`, `num_threads()`, `parallel_for()`, `parallel_for_split()`, `pinned()`, `pool()`, `spawn_background()`, `with_options()` |

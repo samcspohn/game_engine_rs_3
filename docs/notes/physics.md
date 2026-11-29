@@ -237,6 +237,12 @@ The table above predates the shared-phase work below. At 80,000 bodies on
   a random read of a 260-byte contact.
 - **Curve order.** The solver numbers bodies in tree order, so the curve
   sort also cut `avbd`'s solve from 30 to 22 ms.
+- **Flat build.** The top of a tree splits the curve order at the middle
+  until each part has at most 2,048 boxes. Where each node goes follows from
+  the box count alone, so one dispatch builds every part, and the few
+  hundred nodes above them are bounded after. Forking both halves of each
+  split as a nested dispatch went past the pool's nesting limit of 8 at a
+  million boxes.
 - **Tried and dropped.** Walking the awake tree against itself in pairs of
   nodes found the same pairs but was no faster overall. Leaves of 8 or 16
   boxes cut node visits but not time. A parallel tree-order pass matched
@@ -298,22 +304,42 @@ In the game at 80,000 `avbd` boxes it gives 33 FPS against 31.
 A million boxes in 1,024 piles of about 1,000 (`--bodies 1000000 --piles
 1024`), settled:
 
-| Run | `native` | `avbd` |
-|---|---|---|
-| Node 0, 128 threads | 489 ms | 300 ms |
-| Both sockets, 256 threads | 663 ms | 438 ms |
-| Both sockets, 256 threads, `numactl --interleave=all` | 566 ms | 351 ms |
-| Both sockets, 256-thread pool, physics on 128 | | 284 ms |
+| Run | `native` | `avbd` | `avbd` p95 | `avbd` max |
+|---|---|---|---|---|
+| Node 0, 128 threads | 496 ms | 310–311 ms | 318 ms | 323–472 ms |
+| Both sockets, 256 threads | 530 ms | 317–341 ms | 387–399 ms | 736–1,155 ms |
 
-The second socket makes the step slower, with p95 spikes past 600 ms. A
-bigger pool alone costs nothing, as the last row shows, because physics
-then recruits only node 0's threads. The cost is node 1's threads working
-on memory that main allocated on node 0, and sharing cache lines across the
-link. Interleaving the pages halves the first cost but makes node 0's
-threads pay it too.
+Doubling the threads across the second socket gains nothing. The settled
+step is the same or up to 10% slower, and the slowest steps are two to
+three times as long. A first run in a noisier session read 438 ms on both
+sockets, so compare runs from one session.
 
-At this size the tree build forked deeper than the pool's nesting limit of
-8, so forking now stops 7 levels down, at 128 subtrees.
+Timing each phase over the settled quarter shows the second socket is not
+the problem. Its memory isn't either, because main allocates everything on
+node 0 in every run here. A core's second thread is the problem.
+
+| Phase | Node 0, 128 threads | Both, 256 threads | Both, 128, one per core |
+|---|---|---|---|
+| Step | 301 ms | 388 ms | 272 ms |
+| Awake and rest trees | 21 ms | 40 ms | 23 ms |
+| Pairs and contacts | 53 ms | 47 ms | 38 ms |
+| `avbd` body solve | 93 ms | 126 ms | 78 ms |
+| `avbd` dual update | 36 ms | 44 ms | 36 ms |
+| `avbd` coloring | 15 ms | 21 ms | 14 ms |
+| Sleep | 11 ms | 20 ms | 15 ms |
+
+One thread per core on both sockets is the fastest, 10% under node 0's 128
+threads. Every step takes about 108 dispatches in all three. With 256 threads
+each dispatch splits its work twice as fine over threads that share cores,
+and the body solve, trees, coloring and sleep all slow down. Interleaving
+the pages over both nodes took 256 threads from 388 to 351 ms, still behind
+one per core.
+
+The pool now pins every core's first thread before any second one
+([thread-pool](thread-pool.md#pinning)). So the default of one physics
+thread per core gets that layout on both sockets. With every thread count
+left at its default, a 256-thread pool settles at 288 ms, against 337 ms for
+node 0's 128.
 
 The bench isn't confined to one socket the way the engine is, and memory
 shared across the two sockets made it scale badly. Run it under `numactl

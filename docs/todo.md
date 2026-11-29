@@ -21,7 +21,6 @@
 - physics: rapier's `moved` gathers poses on one thread, 2.8 ms at 80,000 bodies
 - physics: the `native` 10,000-box pile never sleeps, while rapier's sleeps after about 30 s
 - physics: `avbd` ignores restitution, so nothing bounces
-- physics: a step on both sockets is slower than on one, since body data isn't placed on the node that solves it
 - physics: `avbd` doesn't pin sticking contact points, the paper's static friction aid
 
 ## Put off

@@ -94,9 +94,13 @@ Two first tries cost the 1M-shape scene about 10% of its frame rate.
 ## Pinning
 
 `ThreadPool::pinned` pins worker `i` to `cpus[i + 1]`, and
-`init_pinned_thread_pool` then pins main to `cpus[0]`. The CPUs are the
-node the engine is confined to, in node order, so the first 64 workers get
-one core each and the rest get the cores' second threads. Threads the
+`init_pinned_thread_pool` then pins main to `cpus[0]`. `cores_first` orders
+the CPUs so every core's first thread comes before any core's second. A
+dispatch recruits the lowest workers, so one of one thread per core lands on
+separate cores. With both sockets on, that spreads it over both, where node
+order put it on node 0's two threads per core. At 1M physics boxes on 128
+threads that was 301 ms a step against 272 ms
+([physics](physics.md#stalls-on-all-128-threads)). Threads the
 engine spawns from main afterwards, like `sclk-monitor` and the poke
 socket, call `unpin_current_thread` so they don't share main's CPU. Only
 the mypool backend pins, so another backend needs `ENGINE_NO_PIN=1`.

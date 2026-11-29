@@ -1,7 +1,6 @@
 //! A bounding volume tree, rebuilt from scratch rather than updated.
 
 use glam::Vec3;
-use parking_lot::Mutex;
 
 use crate::par::{self, Shared};
 
@@ -54,8 +53,6 @@ struct Node {
 const LEAF: usize = 4;
 /// Subtrees with more items than this split at the middle of the curve order, and build their halves on separate threads.
 const PARALLEL: usize = 2048;
-/// Forking stops this many levels down, which is 128 subtrees and under the pool's nesting limit of 8.
-const FORKS: u32 = 7;
 
 type Item = (Aabb, u32);
 
@@ -89,7 +86,43 @@ impl Bvh {
         self.nodes.clear();
         if !self.items.is_empty() {
             self.nodes.resize(node_count(self.items.len()), empty);
-            split(&mut self.nodes, &mut self.items, 0, 0, FORKS);
+            self.build_nodes();
+        }
+    }
+
+    /// Builds every subtree of at most `PARALLEL` items in one dispatch, then bounds the nodes above them.
+    fn build_nodes(&mut self) {
+        let (mut tops, mut parts) = (Vec::new(), Vec::new());
+        cut(
+            &mut self.nodes,
+            &mut self.items,
+            0,
+            0,
+            &mut tops,
+            &mut parts,
+        );
+        let n = parts.len();
+        let shared = Shared::new(&mut parts);
+        let one = par::Work {
+            grain: 1,
+            per_thread: 1,
+        };
+        par::split(n, one, |r| {
+            for i in r {
+                // SAFETY: the pool hands out each index once.
+                let (nodes, items, node_base, item_base) = unsafe { shared.get(i) };
+                split(nodes, items, *node_base, *item_base);
+            }
+        });
+        drop(parts);
+        // Note: `tops` lists parents before children, so in reverse each child is bounded first.
+        for &(top, right) in tops.iter().rev() {
+            let aabb = self.nodes[top + 1].aabb.union(self.nodes[right].aabb);
+            self.nodes[top] = Node {
+                aabb,
+                first: right as u32,
+                count: 0,
+            };
         }
     }
 
@@ -239,10 +272,7 @@ fn radix_sort(keys: &mut Vec<(u32, u32)>) {
 
 /// Builds the subtree over `items` into `nodes`, whose first node is its root.
 /// `node_base` and `item_base` are where both slices start in the whole tree.
-fn split(nodes: &mut [Node], items: &mut [Item], node_base: usize, item_base: usize, forks: u32) {
-    if items.len() > PARALLEL && forks > 0 {
-        return split_middle(nodes, items, node_base, item_base, forks - 1);
-    }
+fn split(nodes: &mut [Node], items: &mut [Item], node_base: usize, item_base: usize) {
     let aabb = items.iter().fold(items[0].0, |a, (b, _)| a.union(*b));
     if items.len() <= LEAF {
         let count = items.len() as u32;
@@ -279,47 +309,66 @@ fn split(nodes: &mut [Node], items: &mut [Item], node_base: usize, item_base: us
     };
     let (left, right) = rest.split_at_mut(left_nodes);
     let (li, ri) = items.split_at_mut(mid);
-    split(left, li, node_base + 1, item_base, 0);
-    split(right, ri, node_base + 1 + left_nodes, item_base + mid, 0);
+    split(left, li, node_base + 1, item_base);
+    split(right, ri, node_base + 1 + left_nodes, item_base + mid);
 }
 
-/// Splits items already in curve order at the middle, builds both halves on separate threads,
-/// and bounds the node by its children. So the top of the tree takes no pass over its items.
-fn split_middle(
-    nodes: &mut [Node],
-    items: &mut [Item],
+/// A subtree left for one thread to build, as its nodes and items and where both start in the whole tree.
+type Part<'a> = (&'a mut [Node], &'a mut [Item], usize, usize);
+
+/// Splits items already in curve order at the middle until each part has at most `PARALLEL` items.
+/// So the top of the tree takes no pass over its items. Each node split here goes in `tops` with its right child.
+fn cut<'a>(
+    nodes: &'a mut [Node],
+    items: &'a mut [Item],
     node_base: usize,
     item_base: usize,
-    forks: u32,
+    tops: &mut Vec<(usize, usize)>,
+    parts: &mut Vec<Part<'a>>,
 ) {
+    if items.len() <= PARALLEL {
+        parts.push((nodes, items, node_base, item_base));
+        return;
+    }
     let mid = items.len() / 2;
     let left_nodes = node_count(mid);
-    let (root, rest) = nodes.split_first_mut().unwrap();
-    let (left, right) = rest.split_at_mut(left_nodes);
+    let right_base = node_base + 1 + left_nodes;
+    tops.push((node_base, right_base));
+    let (left, right) = nodes[1..].split_at_mut(left_nodes);
     let (li, ri) = items.split_at_mut(mid);
-    {
-        let halves = [
-            (&mut *left, li, node_base + 1, item_base),
-            (&mut *right, ri, node_base + 1 + left_nodes, item_base + mid),
-        ]
-        .map(|h| Mutex::new(Some(h)));
-        par::split(
-            2,
-            par::Work {
-                grain: 1,
-                per_thread: 1,
-            },
-            |r| {
-                for i in r {
-                    let (n, it, nb, ib) = halves[i].lock().take().unwrap();
-                    split(n, it, nb, ib, forks);
-                }
-            },
-        );
+    cut(left, li, node_base + 1, item_base, tops, parts);
+    cut(right, ri, right_base, item_base + mid, tops, parts);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_tree_built_in_parts_finds_the_same_items_as_a_scan() {
+        let _pool = super::super::tests::lock();
+        let mut seed = 1u32;
+        let mut next = || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 8) as f32 / (1 << 24) as f32
+        };
+        let mut point = || Vec3::new(next(), next(), next()) * 100.0;
+        let items: Vec<Item> = (0..10_000)
+            .map(|i| (Aabb::around(point(), Vec3::splat(0.5)), i))
+            .collect();
+        let mut tree = Bvh::default();
+        tree.build(items.clone());
+        for _ in 0..200 {
+            let probe = Aabb::around(point(), Vec3::splat(3.0));
+            let mut found = Vec::new();
+            tree.query(&probe, |i| found.push(i));
+            found.sort();
+            let want: Vec<u32> = items
+                .iter()
+                .filter(|(b, _)| b.overlaps(&probe))
+                .map(|(_, i)| *i)
+                .collect();
+            assert_eq!(found, want);
+        }
     }
-    *root = Node {
-        aabb: left[0].aabb.union(right[0].aabb),
-        first: (node_base + 1 + left_nodes) as u32,
-        count: 0,
-    };
 }

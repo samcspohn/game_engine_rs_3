@@ -320,7 +320,8 @@ fn init_pinned_thread_pool() {
     // Backend is selected via ENGINE_POOL_BACKEND (mypool | rayon | orx);
     // defaults to the in-tree work-stealing pool.
     let backend = parallel::BackendKind::from_env();
-    let cpus: Vec<usize> = topology.concat();
+    let mut cpus: Vec<usize> = topology.concat();
+    numa::cores_first(&mut cpus);
     let ok = if no_pin {
         parallel::global::init(backend, n_workers)
     } else {
