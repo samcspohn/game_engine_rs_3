@@ -68,16 +68,19 @@ const STEAL_GRAIN: u64 = 256;
 /// a transform's. `grain` replaces `STEAL_GRAIN` as the smallest range an
 /// owner claims, so it is also the finest a thief can take. `threads`
 /// caps the participants, the caller included.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct Split {
     pub grain: usize,
     pub threads: usize,
+    /// The participants this dispatch may recruit, besides the caller.
+    pub workers: Range<usize>,
 }
 
 impl Split {
     pub const DEFAULT: Split = Split {
         grain: STEAL_GRAIN as usize,
         threads: usize::MAX,
+        workers: 0..usize::MAX,
     };
 }
 
@@ -246,6 +249,8 @@ struct Job {
     n_participants: usize,
     /// Smallest range an owner claims from its cursor. See [`Split`].
     grain: u64,
+    /// The participants that may steal from this job once done with their own, as in `Split::workers`.
+    thieves: (usize, usize),
 }
 
 const EMPTY_JOB: Job = Job {
@@ -255,6 +260,7 @@ const EMPTY_JOB: Job = Job {
     size: 0,
     n_participants: 1,
     grain: STEAL_GRAIN,
+    thieves: (0, usize::MAX),
 };
 
 unsafe fn noop_call(_: *const (), _: Range<usize>) {}
@@ -401,14 +407,24 @@ fn node_slice(start: usize, size: usize, n: usize, v: usize) -> (u64, u64) {
 /// cache affinity). Returns how many were claimed; their participant
 /// ids land in `out[..n]`. Claimed workers are removed from the idle
 /// mask — the caller now owes each of them exactly one mailbox write.
-fn claim_workers(shared: &Shared, want: usize, out: &mut [u32]) -> usize {
+/// Only participants in `workers` are claimed.
+fn claim_workers(shared: &Shared, want: usize, workers: &Range<usize>, out: &mut [u32]) -> usize {
     let mut claimed = 0;
     for (wi, word) in shared.idle_mask.iter().enumerate() {
         if claimed >= want {
             break;
         }
+        // Bit z of this word is participant wi * 64 + z + 1.
+        let bit = |p: usize| p.saturating_sub(wi * 64 + 1).min(64);
+        let (lo, hi) = (bit(workers.start), bit(workers.end));
+        let allowed = if hi <= lo {
+            0
+        } else {
+            (u64::MAX >> (64 - (hi - lo))) << lo
+        };
         loop {
-            let mask = word.load(Ordering::Relaxed);
+            let full = word.load(Ordering::Relaxed);
+            let mask = full & allowed;
             let take = (want - claimed).min(mask.count_ones() as usize);
             if take == 0 {
                 break;
@@ -421,7 +437,7 @@ fn claim_workers(shared: &Shared, want: usize, out: &mut [u32]) -> usize {
                 m &= !b;
             }
             if word
-                .compare_exchange_weak(mask, mask & !bits, Ordering::AcqRel, Ordering::Relaxed)
+                .compare_exchange_weak(full, full & !bits, Ordering::AcqRel, Ordering::Relaxed)
                 .is_ok()
             {
                 let mut b = bits;
@@ -646,7 +662,10 @@ fn scavenge(shared: &Shared, me: usize) -> bool {
         slot.joiners.fetch_add(1, Ordering::AcqRel);
         if slot.state.load(Ordering::Acquire) == jid {
             let job = unsafe { *slot.job.get() };
-            did |= unsafe { steal_sweep(shared, me, jid as u32, &job) };
+            // Note: a job limited to some workers keeps the rest out, so they stay free for their own.
+            if (job.thieves.0..job.thieves.1).contains(&me) {
+                did |= unsafe { steal_sweep(shared, me, jid as u32, &job) };
+            }
         }
         slot.joiners.fetch_sub(1, Ordering::Release);
     }
@@ -1016,7 +1035,8 @@ impl ThreadPool {
         let want = (size - 1)
             .min(shared.num_threads - 1)
             .min(split.threads.max(1) - 1);
-        let claimed = claim_workers(shared, want, unsafe { &mut *slot.members.get() });
+        let members = unsafe { &mut *slot.members.get() };
+        let claimed = claim_workers(shared, want, &split.workers, members);
         let n_participants = claimed + 1;
         unsafe {
             *slot.job.get() = Job {
@@ -1026,6 +1046,7 @@ impl ThreadPool {
                 size,
                 n_participants,
                 grain: split.grain.max(1) as u64,
+                thieves: (split.workers.start, split.workers.end),
             };
         }
         // Pre-count the claimed workers in `joiners` before anything can
@@ -1114,7 +1135,7 @@ impl ThreadPool {
             return;
         }
         let mut buf = [0u32; 1];
-        if claim_workers(shared, 1, &mut buf) == 1 {
+        if claim_workers(shared, 1, &(0..usize::MAX), &mut buf) == 1 {
             let w = buf[0] as usize;
             let jid = shared.job_counter.fetch_add(1, Ordering::Relaxed) + 1;
             shared.mailboxes[w - 1]
@@ -1625,7 +1646,7 @@ mod tests {
         for _ in 0..50 {
             let split = Split {
                 grain: 1,
-                threads: usize::MAX,
+                ..Split::DEFAULT
             };
             pool.parallel_for_split(0..n, split, |r| {
                 for i in r {
@@ -1634,6 +1655,25 @@ mod tests {
             });
         }
         assert!(visits.iter().all(|v| v.load(Ordering::Relaxed) == 50));
+    }
+
+    #[test]
+    fn a_split_recruits_only_its_workers() {
+        let pool = ThreadPool::new(8);
+        let seen: Vec<AtomicU8> = (0..8).map(|_| AtomicU8::new(0)).collect();
+        let split = Split {
+            grain: 1,
+            workers: 5..7,
+            ..Split::DEFAULT
+        };
+        pool.parallel_for_split(0..64, split, |r| {
+            std::thread::sleep(Duration::from_millis(1));
+            let me = CTX.get().unwrap().participant;
+            seen[me].fetch_add(r.len() as u8, Ordering::Relaxed);
+        });
+        let ran: Vec<usize> = (0..8).filter(|&p| seen[p].load(Ordering::Relaxed) > 0).collect();
+        assert!(ran.iter().all(|p| [0, 5, 6].contains(p)), "{ran:?} ran");
+        assert!(ran.len() > 1, "only the caller ran");
     }
 
     #[test]
@@ -1646,6 +1686,7 @@ mod tests {
         let split = Split {
             grain: 1,
             threads: 3,
+            ..Split::DEFAULT
         };
         pool.parallel_for_split(0..n, split, |r| {
             for i in r {

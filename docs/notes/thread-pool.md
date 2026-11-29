@@ -51,14 +51,18 @@ that wants pinning + NUMA placement.
 
 ## Split
 
-`parallel_for_split(range, Split { grain, threads }, body)` is
-`parallel_for` with two knobs, for work whose items are much heavier than a
-transform's.
+`parallel_for_split(range, Split { grain, threads, workers }, body)` is
+`parallel_for` with three knobs, for work whose items are much heavier than
+a transform's.
 
 - **`grain`** is the smallest range an owner claims from its share, and so
   the finest a thief can take. The default is 256. A share smaller than the
   grain is claimed whole, so nothing in it can be stolen.
 - **`threads`** caps the participants, the caller included.
+- **`workers`** is the range of participants the dispatch may recruit,
+  besides the caller. Only those may steal from it too. Otherwise a thread
+  of another team scavenges the job and is busy when its own team calls,
+  which took the physics solve from 284 to 545 ms.
 
 Slice `k` still goes to the `k`-th lowest idle worker, so back-to-back
 dispatches with the same split keep each worker on the same items. The
@@ -104,6 +108,12 @@ threads that was 301 ms a step against 272 ms
 engine spawns from main afterwards, like `sclk-monitor` and the poke
 socket, call `unpin_current_thread` so they don't share main's CPU. Only
 the mypool backend pins, so another backend needs `ENGINE_NO_PIN=1`.
+
+`global::node_teams(n)` cuts participants `0..n` into runs on one NUMA
+node each, from the CPUs the pool was pinned to. Physics gives each run its
+own share of the solve and its own memory
+([physics](physics.md#one-solver-per-socket)). An unpinned pool is one team
+with no node.
 
 Unpinned, two of the pool's own threads could land on one CPU, a busy one
 and one spinning while idle. They then took turns in 3 ms time slices.

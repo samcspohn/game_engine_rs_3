@@ -891,6 +891,26 @@ mod tests {
     }
 
     #[test]
+    fn avbd_keeps_each_teams_buffers_on_its_node() {
+        let _lock = lock();
+        let mut w = Native::avbd();
+        ground(&mut w);
+        for k in 0..512u32 {
+            let (x, y, z) = (k % 8, k / 64, (k / 8) % 8);
+            let at = Vec3::new(x as f32 * 1.1, 1.0 + y as f32 * 1.1, z as f32 * 1.1);
+            w.insert(k, &desc(BodyKind::Dynamic, at, cube(0.5)));
+        }
+        run(&mut w, 60);
+        let Solver::Avbd(scratch) = &w.solver else {
+            unreachable!("built as avbd")
+        };
+        let (checked, wrong) = scratch.misplaced();
+        assert_eq!(wrong, 0, "{wrong} of {checked} pages sit off their team's node");
+        let nodes = engine_core::util::numa::NumaTopology::detect().map_or(1, |t| t.num_nodes());
+        assert!(nodes < 2 || checked > 0, "no pages were checked");
+    }
+
+    #[test]
     fn spheres_and_capsules_rest_on_the_ground() {
         let _lock = lock();
         for (name, mut w) in solvers() {

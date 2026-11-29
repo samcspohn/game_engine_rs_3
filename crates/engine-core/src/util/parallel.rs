@@ -306,6 +306,8 @@ pub mod global {
     use super::*;
 
     static POOL: OnceLock<Pool> = OnceLock::new();
+    /// The CPUs `init_pinned` pinned to. Participant `p` runs on `cpus[p % cpus.len()]`.
+    static PINNED: OnceLock<Vec<usize>> = OnceLock::new();
 
     /// Initialise the global pool. Returns `false` if it was already
     /// initialised; the caller can `assert!` to surface a double-init bug
@@ -316,7 +318,44 @@ pub mod global {
 
     /// `init`, with each worker pinned to one of `cpus` (see [`Pool::pinned`]).
     pub fn init_pinned(kind: BackendKind, num_threads: usize, cpus: &[usize]) -> bool {
-        POOL.set(Pool::pinned(kind, num_threads, cpus)).is_ok()
+        let ok = POOL.set(Pool::pinned(kind, num_threads, cpus)).is_ok();
+        if ok {
+            PINNED.set(cpus.to_vec()).expect("PINNED is set only with POOL");
+        }
+        ok
+    }
+
+    /// A run of participants that all sit on one NUMA node.
+    #[derive(Clone, Debug)]
+    pub struct Team {
+        /// `None` when the pool isn't pinned, so its threads could be anywhere.
+        pub node: Option<u32>,
+        pub threads: Range<usize>,
+    }
+
+    /// Participants `0..n` cut into runs that sit on one NUMA node each.
+    /// An unpinned pool is a single run.
+    pub fn node_teams(n: usize) -> Vec<Team> {
+        let n = n.min(num_threads());
+        let topology = crate::util::numa::NumaTopology::detect();
+        let (Some(cpus), Ok(topology)) = (PINNED.get(), topology) else {
+            return vec![Team {
+                node: None,
+                threads: 0..n,
+            }];
+        };
+        let node = |p: usize| topology.node_of_cpu(cpus[p % cpus.len()]);
+        let mut teams: Vec<Team> = Vec::new();
+        for p in 0..n {
+            match teams.last_mut() {
+                Some(t) if t.node == node(p) => t.threads.end = p + 1,
+                _ => teams.push(Team {
+                    node: node(p),
+                    threads: p..p + 1,
+                }),
+            }
+        }
+        teams
     }
 
     /// Initialise with backend-specific options (see [`Pool::with_options`]).

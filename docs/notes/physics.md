@@ -315,8 +315,8 @@ three times as long. A first run in a noisier session read 438 ms on both
 sockets, so compare runs from one session.
 
 Timing each phase over the settled quarter shows the second socket is not
-the problem. Its memory isn't either, because main allocates everything on
-node 0 in every run here. A core's second thread is the problem.
+the problem here. A core's second thread is. Memory placement matters too,
+as [one solver per socket](#one-solver-per-socket) shows.
 
 | Phase | Node 0, 128 threads | Both, 256 threads | Both, 128, one per core |
 |---|---|---|---|
@@ -349,6 +349,32 @@ the last quarter of the steps, once the pile has landed and contacts peak.
 Rapier's pile falls asleep after about 30 s in the game. The native pile
 doesn't. By step 800, about 300 of its boxes are still sliding and tumbling
 at the edges of one connected pile, and that keeps the whole island awake.
+
+### One solver per socket
+
+`avbd` gives each NUMA node's threads, a team, its own slice of the awake
+bodies in tree order. Each team solves its own slice color by color, on its
+own threads only. A body touching another team's is solved afterwards in one
+shared pass per color, about 3,500 of a million. Same-color bodies never
+touch, so the result is exactly the one-team solve.
+
+Each team's movers, poses, constraints and edge lists are a buffer of its
+own, kept from step to step. When one grows, `mbind` binds it to the team's
+node before anything writes it. A contact belongs to the team of its first
+solved body. A test checks with `move_pages` that every page sits on its
+team's node, and a 1M run checked up to 174,000 pages with none off.
+
+| 1M boxes, 1,024 piles, both sockets | Settled `avbd` step |
+|---|---|
+| One solve over both sockets | 273–279 ms |
+| A solve per team, memory on node 0 | 295–296 ms |
+| A solve per team, memory per team | 218–232 ms |
+| Two independent 500k runs, one per socket | 153–158 ms |
+
+Splitting the work without moving its memory made it slower, because node
+1's team read everything across the link. The rest of the gap to two
+independent runs is in the shared phases. Trees, pairs, coloring and sleep
+still run over both sockets on memory that main placed.
 
 ## The avbd backend
 

@@ -12,7 +12,7 @@ use glam::{Mat3, Quat, Vec3};
 
 use super::{Body, Contact, SLOP};
 use crate::backend::BodyKind;
-use crate::par::{self, Shared};
+use crate::par::{self, Placed, Shared};
 
 const ITERATIONS: u32 = 6;
 /// The share of an overlap left over from last step that this step ignores.
@@ -65,6 +65,8 @@ struct Point {
 struct Constraint {
     a: u32,
     b: u32,
+    /// The contact it was made from, which gets its forces back at the end.
+    contact: u32,
     basis: [Vec3; 3],
     friction: f32,
     points: [Point; 4],
@@ -93,12 +95,58 @@ impl Constraint {
     }
 }
 
-/// Buffers kept from step to step so they aren't reallocated.
+/// Buffers kept from step to step, one part per team on the team's node.
+/// Note: a body's part is its team's, and so is a constraint's, the team of its first solved body.
 #[derive(Default)]
 pub(super) struct Scratch {
-    constraints: Vec<Constraint>,
-    adjacent: Vec<Edge>,
+    movers: Placed<Mover>,
+    x: Placed<Delta>,
+    constraints: Placed<Constraint>,
+    edges: Placed<Edge>,
+    /// Where each body's edges start in its team's part, and one more for the end.
+    offsets: Placed<u32>,
 }
+
+impl Scratch {
+    /// How many resident pages were checked, and how many sit off their team's node.
+    #[cfg(test)]
+    pub(super) fn misplaced(&self) -> (usize, usize) {
+        let all = [
+            self.movers.misplaced(),
+            self.x.misplaced(),
+            self.constraints.misplaced(),
+            self.edges.misplaced(),
+            self.offsets.misplaced(),
+        ];
+        all.into_iter().fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1))
+    }
+}
+
+/// Where each team's part of a whole array starts, and the whole length at the end.
+struct Cut(Vec<usize>);
+
+impl Cut {
+    fn team(&self, i: usize) -> usize {
+        self.0[1..self.0.len() - 1].partition_point(|&s| s <= i)
+    }
+
+    /// The team holding item `i`, and where it sits in that team's part.
+    fn at(&self, i: usize) -> (usize, usize) {
+        let t = self.team(i);
+        (t, i - self.0[t])
+    }
+
+    fn range(&self, t: usize) -> Range<usize> {
+        self.0[t]..self.0[t + 1]
+    }
+
+    fn lens(&self) -> Vec<usize> {
+        self.0.windows(2).map(|w| w[1] - w[0]).collect()
+    }
+}
+
+/// Teams are packed into an edge's constraint reference, so there can be at most this many.
+const TEAM_BITS: u32 = 3;
 
 /// Moves every body in `awake` through one step of `dt`, and stores each contact's forces for the next.
 /// Note: the forces are kept in the contact's impulse fields.
@@ -137,8 +185,26 @@ pub(super) fn solve(
                 },
         }
     };
-    let movers = par::fill(n, par::BODIES, |k| {
-        body(k).map_or(STILL, |b| {
+    // Note: body 0 stands in for the unsolved, and team 0 holds it.
+    let teams = par::teams().len();
+    assert!(
+        teams <= 1 << TEAM_BITS,
+        "{teams} teams, but an edge packs {TEAM_BITS} bits of team"
+    );
+    let mut starts = vec![0];
+    starts.extend((1..teams).map(|t| 1 + team_part(n - 1, t).start));
+    starts.push(n);
+    let cut = Cut(starts);
+    let lens = cut.lens();
+    let Scratch {
+        movers,
+        x,
+        constraints,
+        edges: edge_parts,
+        offsets,
+    } = scratch;
+    movers.fill(&lens, par::BODIES, |t, j| {
+        body(cut.0[t] + j).map_or(STILL, |b| {
             if !solved(b) {
                 return Mover {
                     target: coast(b),
@@ -158,70 +224,163 @@ pub(super) fn solve(
             }
         })
     });
-    let mut x = par::fill(n, par::BODIES, |k| body(k).map_or(Delta::default(), coast));
+    let movers = &*movers;
+    let mover = |k: usize| {
+        let (t, j) = cut.at(k);
+        &movers.part(t)[j]
+    };
+    let solved = |k: u32| mover(k as usize).mass > 0.0;
+    x.fill(&lens, par::BODIES, |t, j| {
+        body(cut.0[t] + j).map_or(Delta::default(), coast)
+    });
 
-    let cs = &mut scratch.constraints;
-    par::fill_into(cs, contacts.len(), par::CONSTRAINTS, |i| {
-        let c = &contacts[i];
+    // Note: a contact goes to the team of its first solved body, so most of a team's contacts stay home.
+    let owner = par::fill(contacts.len(), par::BODIES, |i| {
+        let (a, b) = (slot[contacts[i].a as usize], slot[contacts[i].b as usize]);
+        cut.team(if solved(a) { a } else { b } as usize) as u8
+    });
+    let mut picks: Vec<Vec<u32>> = vec![Vec::new(); teams];
+    {
+        let out = Shared::new(&mut picks);
+        par::on_teams(|t| {
+            let mine = par::collect(owner.len(), par::BODIES, |r| {
+                r.filter(|&i| owner[i] as usize == t)
+                    .map(|i| i as u32)
+                    .collect()
+            });
+            // SAFETY: each team writes its own list.
+            unsafe { *out.get(t) = mine };
+        });
+    }
+    let picked: Vec<usize> = picks.iter().map(Vec::len).collect();
+    constraints.fill(&picked, par::CONSTRAINTS, |t, j| {
+        let i = picks[t][j];
+        let c = &contacts[i as usize];
         let (a, b) = (slot[c.a as usize], slot[c.b as usize]);
         let at = (bodies[c.a as usize].position, bodies[c.b as usize].position);
-        prepare(c, a, b, at)
+        prepare(c, i, a, b, at)
     });
-    let starts = adjacency(&mut scratch.adjacent, cs, &movers);
-    let adj = &scratch.adjacent;
-    let edges = |k: usize| &adj[starts[k] as usize..starts[k + 1] as usize];
+    adjacency(edge_parts, offsets, constraints, &cut, &solved);
+    let (edge_parts, offsets) = (&*edge_parts, &*offsets);
+    let edges = |k: usize| {
+        let (t, j) = cut.at(k);
+        let off = offsets.part(t);
+        &edge_parts.part(t)[off[j] as usize..off[j + 1] as usize]
+    };
     // Note: a hashed serial keeps chains of rank short, and 0 marks a body that isn't solved.
     let rank = par::fill(n, par::BODIES, |k| match body(k) {
-        Some(b) if movers[k].mass > 0.0 => {
-            (b.serial.wrapping_mul(0x9e37_79b9) as u64) << 32 | k as u64
-        }
+        Some(b) if solved(k as u32) => (b.serial.wrapping_mul(0x9e37_79b9) as u64) << 32 | k as u64,
         _ => 0,
     });
     let mut col = par::fill(n, par::BODIES, |k| body(k).map_or(0, |b| b.color));
     let (order, colors) = color(&mut col, &rank, &edges);
 
+    let on_edge = match teams {
+        1 => Vec::new(),
+        _ => par::fill(n, par::BODIES, |k| {
+            let other_team =
+                |e: &Edge| solved(e.other) && cut.team(e.other as usize) != cut.team(k);
+            solved(k as u32) && edges(k).iter().any(other_team)
+        }),
+    };
+    let edge_colors: Vec<Vec<u32>> = match teams {
+        1 => Vec::new(),
+        _ => colors
+            .iter()
+            .map(|r| {
+                let list = &order[r.clone()];
+                par::collect(list.len(), par::BODIES, |s| {
+                    list[s]
+                        .iter()
+                        .copied()
+                        .filter(|&k| on_edge[k as usize])
+                        .collect()
+                })
+            })
+            .collect(),
+    };
     let inv_h2 = 1.0 / (dt * dt);
     for _ in 0..ITERATIONS {
-        for r in &colors {
-            let xs = Shared::new(&mut x);
-            par::split(r.len(), par::CONSTRAINTS, |s| {
-                for &k in &order[r.start + s.start..r.start + s.end] {
-                    let k = k as usize;
-                    let next = step_body(&movers[k], k, &xs, cs, edges(k), inv_h2);
-                    // SAFETY: no two bodies of one color touch, so no one else reads `k` now.
-                    unsafe { xs.write(k, next) };
+        {
+            let xs = x.shared();
+            // SAFETY: a neighbour never has this body's color, so no one writes these now.
+            let read = |k: u32| {
+                let (t, j) = cut.at(k as usize);
+                unsafe { xs[t].read(j) }
+            };
+            let cs = &*constraints;
+            let constraint = |end: u32| constraint(cs, end);
+            let solve_color = |list: &[u32], skip_edge: bool| {
+                par::split(list.len(), par::CONSTRAINTS, |s| {
+                    for &k in &list[s] {
+                        if skip_edge && on_edge[k as usize] {
+                            continue;
+                        }
+                        let next = step_body(
+                            mover(k as usize),
+                            k,
+                            &read,
+                            &constraint,
+                            edges(k as usize),
+                            inv_h2,
+                        );
+                        let (t, j) = cut.at(k as usize);
+                        // SAFETY: no two bodies of one color touch, so no one else reads `k` now.
+                        unsafe { xs[t].write(j, next) };
+                    }
+                });
+            };
+            // Note: a team's bodies away from its edge touch no other team's, so the teams run their colors apart.
+            par::on_teams(|t| {
+                for r in &colors {
+                    let list = &order[r.clone()];
+                    let from = list.partition_point(|&k| (k as usize) < cut.0[t]);
+                    let to = list.partition_point(|&k| (k as usize) < cut.0[t + 1]);
+                    solve_color(&list[from..to], teams > 1);
                 }
             });
-        }
-        let m = cs.len();
-        let shared = Shared::new(cs);
-        par::split(m, par::CONSTRAINTS, |r| {
-            for i in r {
-                // SAFETY: the pool hands out each constraint once.
-                update_dual(unsafe { shared.get(i) }, &x);
+            for list in &edge_colors {
+                solve_color(list, false);
             }
+        }
+        let read = |k: u32| {
+            let (t, j) = cut.at(k as usize);
+            x.part(t)[j]
+        };
+        let counts: Vec<usize> = (0..teams).map(|t| constraints.part(t).len()).collect();
+        let cs = constraints.shared();
+        par::on_teams(|t| {
+            par::split(counts[t], par::CONSTRAINTS, |r| {
+                for i in r {
+                    // SAFETY: each team updates its own part, and the pool hands out each constraint once.
+                    update_dual(unsafe { cs[t].get(i) }, &read);
+                }
+            });
         });
     }
 
     let out = Shared::new(contacts);
-    par::split(cs.len(), par::CONSTRAINTS, |r| {
-        for i in r {
-            let c = &cs[i];
-            // SAFETY: constraint `i` was made from contact `i`.
-            let contact = unsafe { out.get(i) };
-            for (p, q) in contact.points[..c.count].iter_mut().zip(&c.points) {
-                p.normal_impulse = q.lambda.x;
-                p.tangent_impulse = c.basis[1] * q.lambda.y + c.basis[2] * q.lambda.z;
-                p.penalty = [q.k.x, q.k.y.max(q.k.z)];
+    par::on_teams(|t| {
+        let cs = constraints.part(t);
+        par::split(cs.len(), par::CONSTRAINTS, |r| {
+            for c in &cs[r] {
+                // SAFETY: each contact made one constraint.
+                let contact = unsafe { out.get(c.contact as usize) };
+                for (p, q) in contact.points[..c.count].iter_mut().zip(&c.points) {
+                    p.normal_impulse = q.lambda.x;
+                    p.tangent_impulse = c.basis[1] * q.lambda.y + c.basis[2] * q.lambda.z;
+                    p.penalty = [q.k.x, q.k.y.max(q.k.z)];
+                }
             }
-        }
+        });
     });
     let bs = Shared::new(bodies);
     par::split(awake.len(), par::BODIES, |r| {
         for k in r {
             // SAFETY: `awake` lists each body once.
             let b = unsafe { bs.get(awake[k] as usize) };
-            let d = x[k + 1];
+            let (t, j) = cut.at(k + 1);
+            let d = x.part(t)[j];
             (b.velocity, b.spin, b.color) = (d.p / dt, d.r / dt, col[k + 1]);
             b.position += d.p;
             b.rotation = (Quat::from_scaled_axis(d.r) * b.rotation).normalize();
@@ -229,7 +388,7 @@ pub(super) fn solve(
     });
 }
 
-fn prepare(c: &Contact, a: u32, b: u32, (pa, pb): (Vec3, Vec3)) -> Constraint {
+fn prepare(c: &Contact, contact: u32, a: u32, b: u32, (pa, pb): (Vec3, Vec3)) -> Constraint {
     let n = c.normal;
     let (t1, t2) = n.any_orthonormal_pair();
     let mut points = [Point::default(); 4];
@@ -254,6 +413,7 @@ fn prepare(c: &Contact, a: u32, b: u32, (pa, pb): (Vec3, Vec3)) -> Constraint {
     Constraint {
         a,
         b,
+        contact,
         basis: [n, t1, t2],
         friction: c.friction,
         points,
@@ -262,57 +422,114 @@ fn prepare(c: &Contact, a: u32, b: u32, (pa, pb): (Vec3, Vec3)) -> Constraint {
 }
 
 /// One of a body's constraints, and the body at its other end.
-#[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Default)]
 struct Edge {
-    /// The constraint index shifted left, and 1 for the `b` end.
+    /// The constraint's place in its team's part, then its team, then 1 for the `b` end.
     end: u32,
     other: u32,
 }
 
-/// Lists each solved body's constraints, and returns where each body's list starts.
-/// Lists are sorted, so sums come out the same on any thread count.
-fn adjacency(adj: &mut Vec<Edge>, cs: &[Constraint], movers: &[Mover]) -> Vec<u32> {
-    let n = movers.len();
-    let count: Vec<AtomicU32> = (0..n).map(|_| AtomicU32::new(0)).collect();
-    let ends = |c: &Constraint| {
-        [(c.a, 0, c.b), (c.b, 1, c.a)]
+/// The constraint at an edge's end.
+fn constraint(cs: &Placed<Constraint>, end: u32) -> &Constraint {
+    let team = (end >> 1) & ((1 << TEAM_BITS) - 1);
+    &cs.part(team as usize)[(end >> (TEAM_BITS + 1)) as usize]
+}
+
+/// Lists each solved body's constraints in its team's part of `edges`, and where each list starts in `offsets`.
+/// Lists are sorted by contact, so sums come out the same on any thread count.
+fn adjacency(
+    edges: &mut Placed<Edge>,
+    offsets: &mut Placed<u32>,
+    cs: &Placed<Constraint>,
+    cut: &Cut,
+    solved: &(impl Fn(u32) -> bool + Sync),
+) {
+    let teams = cut.0.len() - 1;
+    let ends = |t: usize, i: usize| {
+        let c = &cs.part(t)[i];
+        let end = |side: u32| (i as u32) << (TEAM_BITS + 1) | (t as u32) << 1 | side;
+        [(c.a, end(0), c.b), (c.b, end(1), c.a)]
             .into_iter()
-            .filter(|e| movers[e.0 as usize].mass > 0.0)
+            .filter(|e| solved(e.0))
+            .map(|(k, end, other)| (k as usize, Edge { end, other }))
     };
-    par::split(cs.len(), par::BODIES, |r| {
-        for c in &cs[r] {
-            for (k, _, _) in ends(c) {
-                count[k as usize].fetch_add(1, Ordering::Relaxed);
+    // Note: a constraint on a team's edge lists one end with another team, so those ends travel apart.
+    let mut away: Vec<Vec<(usize, Edge)>> = vec![Vec::new(); teams];
+    let mut counts: Vec<Vec<AtomicU32>> = (0..teams).map(|_| Vec::new()).collect();
+    {
+        let (away_out, counts_out) = (Shared::new(&mut away), Shared::new(&mut counts));
+        par::on_teams(|t| {
+            let range = cut.range(t);
+            let count: Vec<AtomicU32> = range.clone().map(|_| AtomicU32::new(0)).collect();
+            let gone = par::collect(cs.part(t).len(), par::BODIES, |r| {
+                let mut gone = Vec::new();
+                for (k, e) in r.flat_map(|i| ends(t, i)) {
+                    match range.contains(&k) {
+                        true => _ = count[k - range.start].fetch_add(1, Ordering::Relaxed),
+                        false => gone.push((k, e)),
+                    }
+                }
+                gone
+            });
+            // SAFETY: each team writes its own lists.
+            unsafe { (*away_out.get(t), *counts_out.get(t)) = (gone, count) };
+        });
+    }
+    let incoming = |t: usize| {
+        let range = cut.range(t);
+        let from = away.iter().flatten();
+        from.filter(move |(k, _)| range.contains(k)).copied()
+    };
+    let mut starts: Vec<Vec<u32>> = vec![Vec::new(); teams];
+    {
+        let out = Shared::new(&mut starts);
+        par::on_teams(|t| {
+            let start = cut.0[t];
+            for (k, _) in incoming(t) {
+                counts[t][k - start].fetch_add(1, Ordering::Relaxed);
             }
-        }
-    });
-    let mut starts = Vec::with_capacity(n + 1);
-    let total = count.iter().fold(0, |at, c| {
-        starts.push(at);
-        at + c.load(Ordering::Relaxed)
-    });
-    starts.push(total);
-    let cursor: Vec<AtomicU32> = starts[..n].iter().map(|&s| AtomicU32::new(s)).collect();
-    adj.clear();
-    adj.resize(total as usize, Edge::default());
-    let out = Shared::new(adj);
-    par::split(cs.len(), par::BODIES, |r| {
-        for i in r {
-            for (k, side, other) in ends(&cs[i]) {
-                let at = cursor[k as usize].fetch_add(1, Ordering::Relaxed);
-                let end = (i as u32) << 1 | side;
-                // SAFETY: each cursor hands out its own places once.
-                unsafe { out.write(at as usize, Edge { end, other }) };
+            let mut at = Vec::with_capacity(counts[t].len() + 1);
+            let total = counts[t].iter().fold(0, |sum, c| {
+                at.push(sum);
+                sum + c.load(Ordering::Relaxed)
+            });
+            at.push(total);
+            // SAFETY: each team writes its own list.
+            unsafe { *out.get(t) = at };
+        });
+    }
+    let lens: Vec<usize> = starts.iter().map(Vec::len).collect();
+    offsets.fill(&lens, par::BODIES, |t, j| starts[t][j]);
+    let totals: Vec<usize> = starts.iter().map(|s| *s.last().unwrap() as usize).collect();
+    edges.fill(&totals, par::BODIES, |_, _| Edge::default());
+    let out = edges.shared();
+    par::on_teams(|t| {
+        let (range, off) = (cut.range(t), offsets.part(t));
+        let cursor: Vec<AtomicU32> = off[..range.len()]
+            .iter()
+            .map(|&o| AtomicU32::new(o))
+            .collect();
+        let put = |k: usize, e: Edge| {
+            let at = cursor[k - range.start].fetch_add(1, Ordering::Relaxed);
+            // SAFETY: each cursor hands out its own places once.
+            unsafe { out[t].write(at as usize, e) };
+        };
+        par::split(cs.part(t).len(), par::BODIES, |r| {
+            for (k, e) in r.flat_map(|i| ends(t, i)) {
+                if range.contains(&k) {
+                    put(k, e);
+                }
             }
-        }
+        });
+        incoming(t).for_each(|(k, e)| put(k, e));
+        par::split(range.len(), par::BODIES, |r| {
+            for j in r {
+                // SAFETY: each body's list is its own range.
+                unsafe { out[t].slice(off[j] as usize..off[j + 1] as usize) }
+                    .sort_unstable_by_key(|e| (constraint(cs, e.end).contact, e.end & 1));
+            }
+        });
     });
-    par::split(n, par::BODIES, |r| {
-        for k in r {
-            // SAFETY: each body's list is its own range.
-            unsafe { out.slice(starts[k] as usize..starts[k + 1] as usize) }.sort_unstable();
-        }
-    });
-    starts
 }
 
 /// Colors the solved bodies so that no two of one color touch, and lists them by color.
@@ -374,29 +591,36 @@ fn color<'a>(
     (order, (0..colors).map(|c| start[c]..start[c + 1]).collect())
 }
 
+/// The part of `0..n` team `t` takes, sized to its share of the threads.
+fn team_part(n: usize, t: usize) -> Range<usize> {
+    let teams = par::teams();
+    let size = |t: &par::Team| t.threads.len();
+    let total: usize = teams.iter().map(size).sum();
+    let before: usize = teams[..t].iter().map(size).sum();
+    n * before / total..n * (before + size(&teams[t])) / total
+}
+
 fn outer(a: Vec3, b: Vec3) -> Mat3 {
     Mat3::from_cols(a * b.x, a * b.y, a * b.z)
 }
 
 /// One Newton step on body `k`'s pose, with every other body held where it is.
-fn step_body(
+fn step_body<'a>(
     m: &Mover,
-    k: usize,
-    x: &Shared<Delta>,
-    cs: &[Constraint],
+    k: u32,
+    read: &impl Fn(u32) -> Delta,
+    constraint: &impl Fn(u32) -> &'a Constraint,
     edges: &[Edge],
     inv_h2: f32,
 ) -> Delta {
-    // SAFETY: a neighbour never has this body's color, so no one writes these now.
-    let read = |i: u32| unsafe { x.read(i as usize) };
-    let xk = read(k as u32);
+    let xk = read(k);
     let mut lin = Mat3::from_diagonal(Vec3::splat(m.mass * inv_h2));
     let mut ang = m.inertia * inv_h2;
     let mut cross = Mat3::ZERO;
     let mut g_lin = (xk.p - m.target.p) * (m.mass * inv_h2);
     let mut g_ang = ang * (xk.r - m.target.r);
     for &Edge { end: e, .. } in edges {
-        let c = &cs[(e >> 1) as usize];
+        let c = constraint(e);
         let (xa, xb) = (read(c.a), read(c.b));
         for p in &c.points[..c.count] {
             let err = c.error(p, xa, xb);
@@ -434,8 +658,8 @@ fn step_body(
     }
 }
 
-fn update_dual(c: &mut Constraint, x: &[Delta]) {
-    let (xa, xb) = (x[c.a as usize], x[c.b as usize]);
+fn update_dual(c: &mut Constraint, read: &impl Fn(u32) -> Delta) {
+    let (xa, xb) = (read(c.a), read(c.b));
     for i in 0..c.count {
         let err = c.error(&c.points[i], xa, xb);
         let (f, held) = c.force(&c.points[i], err);

@@ -8,6 +8,8 @@ one item you are changing, not the module to find out what exists.
 
 ```rust
 impl Constraint
+impl Scratch
+impl Cut
 ```
 
 ### crates/engine-physics/src/native/bvh.rs

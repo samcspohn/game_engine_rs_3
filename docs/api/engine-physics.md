@@ -60,6 +60,11 @@ pub fn register_components()
 ### crates/engine-physics/src/par.rs
 
 ```rust
+impl Default for Placed<T>
+impl Placed<T>
+  pub fn fill(&mut self, lens: &[usize], work: Work, f: impl Fn(usize, usize) -> T + Sync)
+  pub fn part(&self, t: usize) -> &[T]
+  pub fn shared(&mut self) -> Vec<Shared<'_, T>>
 impl Shared<'a, T>
   pub fn new(s: &'a mut [T]) -> Self
   pub unsafe fn get(&self, i: usize) -> &mut T

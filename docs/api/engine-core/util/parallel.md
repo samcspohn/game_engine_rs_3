@@ -26,13 +26,16 @@ impl Pool
   pub fn spawn_background<F>(&self, f: F) where F: FnOnce() + Send + 'static,
   pub fn init(kind: BackendKind, num_threads: usize) -> bool
   pub fn init_pinned(kind: BackendKind, num_threads: usize, cpus: &[usize]) -> bool
-  pub fn init_with_options(kind: BackendKind, num_threads: usize, work_stealing: bool) -> bool
-  pub fn pool() -> &'static Pool
-  pub fn is_initialized() -> bool
-  pub fn num_threads() -> usize
-  pub fn parallel_for<F>(range: Range<usize>, body: F) where F: Fn(Range<usize>) + Sync + Send,
-  pub fn parallel_for_split<F>(range: Range<usize>, split: Split, body: F) where F: Fn(Range<usize>) + Sync + Send,
-  pub fn spawn_background<F>(f: F) where F: FnOnce() + Send + 'static,
+pub struct Team
+  pub node: Option<u32>, pub threads: Range<usize>
+pub fn node_teams(n: usize) -> Vec<Team>
+pub fn init_with_options(kind: BackendKind, num_threads: usize, work_stealing: bool) -> bool
+pub fn pool() -> &'static Pool
+pub fn is_initialized() -> bool
+pub fn num_threads() -> usize
+pub fn parallel_for<F>(range: Range<usize>, body: F) where F: Fn(Range<usize>) + Sync + Send,
+pub fn parallel_for_split<F>(range: Range<usize>, split: Split, body: F) where F: Fn(Range<usize>) + Sync + Send,
+pub fn spawn_background<F>(f: F) where F: FnOnce() + Send + 'static,
 pub use global::parallel_for;
-  pub fn bitmap_task_layout(n_words: usize) -> BitmapTaskLayout
+pub fn bitmap_task_layout(n_words: usize) -> BitmapTaskLayout
 ```

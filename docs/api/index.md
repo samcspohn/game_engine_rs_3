@@ -24,7 +24,7 @@ inside it.
 | `engine-core::component` | [engine-core/component.md](engine-core/component.md) | 1225 | `Component`, `ComponentRef`, `ComponentRegistry`, `ComponentStorage`, `Entity`, `EntityMut`, `EntityRef`, `EntityView`, `System`, `World` |
 | `engine-core::mesh` | [engine-core/mesh.md](engine-core/mesh.md) | 223 | `Aabb`, `Mesh`, `Vertex` |
 | `engine-core::transform` | [engine-core/transform.md](engine-core/transform.md) | 1308 | `Children`, `Dirty`, `Lookup`, `Name`, `Path`, `PerfCounter`, `PerfCounterDisplay`, `StaticPerfCounters`, `Symbol`, `Transform`, `TransformGuard`, `TransformHierarchy`, `WorldId`, `_Transform` |
-| `engine-core::util` | [engine-core/util/index.md](engine-core/util/index.md) | 725 | `Avail`, `BackendKind`, `BitmapTaskLayout`, `Config`, `Container`, `DispatchTiming`, `MempolicyGuard`, `NumaNode`, `NumaTopology`, `Pool`, `PoolConfig`, `Scope`, `SegStorage`, `Split`, +2 more |
+| `engine-core::util` | [engine-core/util/index.md](engine-core/util/index.md) | 731 | `Avail`, `BackendKind`, `BitmapTaskLayout`, `Config`, `Container`, `DispatchTiming`, `MempolicyGuard`, `NumaNode`, `NumaTopology`, `Pool`, `PoolConfig`, `Scope`, `SegStorage`, `Split`, +3 more |
 | `engine-core::asset` | [engine-core/asset.md](engine-core/asset.md) | 440 | `AssetRegistry`, `MeshBounds`, `MeshId`, `MeshSlot` |
 | `engine-core::asset_type` | [engine-core/asset_type.md](engine-core/asset_type.md) | 152 | `AssetType` |
 | `engine-core::inherit` | [engine-core/inherit.md](engine-core/inherit.md) | 186 | `Edit`, `SceneInstance` |
@@ -41,8 +41,8 @@ inside it.
 | `engine-core::worlds` | [engine-core/worlds.md](engine-core/worlds.md) | 167 | `WorldHandle` |
 | `engine-derive` | [engine-derive.md](engine-derive.md) | 154 | — |
 | `engine-editor-api` | [engine-editor-api.md](engine-editor-api.md) | 127 | — |
-| `engine-physics::native` | [engine-physics/native.md](engine-physics/native.md) | 317 | — |
-| `engine-physics` | [engine-physics.md](engine-physics.md) | 625 | `Backend`, `BodyDesc`, `BodyKind`, `BoxCollider`, `CapsuleCollider`, `Physics`, `PhysicsBackend`, `RigidBody`, `Shape`, `ShapeDesc`, `SphereCollider`, `Surface` |
+| `engine-physics::native` | [engine-physics/native.md](engine-physics/native.md) | 323 | — |
+| `engine-physics` | [engine-physics.md](engine-physics.md) | 681 | `Backend`, `BodyDesc`, `BodyKind`, `BoxCollider`, `CapsuleCollider`, `Physics`, `PhysicsBackend`, `RigidBody`, `Shape`, `ShapeDesc`, `SphereCollider`, `Surface` |
 | `engine-render::assets` | [engine-render/assets.md](engine-render/assets.md) | 574 | `GpuMaterial`, `GpuMaterialStore`, `GpuMeshStore`, `GpuTextureStore`, `MeshTableEntry` |
 | `engine-render::ui` | [engine-render/ui/index.md](engine-render/ui/index.md) | 1089 | `BarMenu`, `Button`, `ButtonStyle`, `Checkbox`, `CheckboxStyle`, `DockSpace`, `DockStyle`, `Drag`, `DragNode`, `DragPanel`, `DropMark`, `Dropped`, `Event`, `Events`, +48 more |
 | `engine-render::camera` | [engine-render/camera.md](engine-render/camera.md) | 1260 | `CameraHandle`, `CameraResolution`, `CameraSceneResources`, `CameraState`, `DrawPlan`, `RenderCamera`, `WorldSource` |

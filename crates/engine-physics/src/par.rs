@@ -1,12 +1,14 @@
 //! Spreads physics loops over the engine's thread pool.
 
+use std::cell::Cell;
 use std::marker::PhantomData;
 use std::ops::Range;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use engine_core::util::numa;
+pub(super) use engine_core::util::parallel::global::Team;
 use engine_core::util::parallel::{Split, global};
+use engine_core::util::{numa, numa_mem};
 use parking_lot::Mutex;
 
 /// The most threads one dispatch may recruit, set by `ENGINE_PHYSICS_THREADS`.
@@ -21,6 +23,65 @@ fn threads() -> usize {
         });
         n.clamp(1, global::num_threads())
     })
+}
+
+/// The physics threads cut into one team per NUMA node, in participant order.
+pub(super) fn teams() -> &'static [Team] {
+    static TEAMS: OnceLock<Vec<Team>> = OnceLock::new();
+    TEAMS.get_or_init(find_teams)
+}
+
+#[cfg(not(test))]
+fn find_teams() -> Vec<Team> {
+    global::node_teams(threads())
+}
+
+/// Note: tests cut the threads in two, on two nodes where the machine has them, so the team paths run anywhere.
+#[cfg(test)]
+fn find_teams() -> Vec<Team> {
+    let n = threads().max(2);
+    let nodes = numa::NumaTopology::detect().map_or(1, |t| t.num_nodes());
+    let node = |i: u32| (nodes > 1).then_some(i);
+    let team = |i: u32, threads: Range<usize>| Team {
+        node: node(i),
+        threads,
+    };
+    vec![team(0, 0..n / 2), team(1, n / 2..n)]
+}
+
+thread_local! {
+    /// The team this thread's splits recruit from, inside `on_teams`.
+    static TEAM: Cell<Option<(usize, usize)>> = const { Cell::new(None) };
+}
+
+/// Runs `f(t)` for every team `t` at once, each on a thread of that team.
+/// A split inside `f` recruits only that team, so it stays on one node.
+pub(super) fn on_teams(f: impl Fn(usize) + Sync) {
+    spread(teams(), 0, &f);
+}
+
+fn spread(teams: &[Team], first: usize, f: &(impl Fn(usize) + Sync)) {
+    if let [team] = teams {
+        let outer = TEAM.replace(Some((team.threads.start, team.threads.end)));
+        f(first);
+        TEAM.set(outer);
+        return;
+    }
+    let mid = teams.len() / 2;
+    // Note: any idle thread of the other half leads it, because waiting on one thread stalled whole steps.
+    let split = Split {
+        grain: 1,
+        threads: 2,
+        workers: teams[mid].threads.clone(),
+    };
+    global::parallel_for_split(0..2, split, |r| {
+        for half in r {
+            match half {
+                0 => spread(&teams[..mid], first, f),
+                _ => spread(&teams[mid..], first + mid, f),
+            }
+        }
+    });
 }
 
 /// How a loop's items are shared out. A dispatch recruits one thread per `per_thread` items.
@@ -50,7 +111,11 @@ pub(super) const LEAVES: Work = Work {
 /// Runs `f` over `0..n` on the engine's pool, with one contiguous share per thread.
 /// Note: a loop of one thread's worth runs on the calling thread, so small scenes skip the dispatch.
 pub(super) fn split(n: usize, work: Work, f: impl Fn(Range<usize>) + Sync + Send) {
-    let threads = threads().min(n.div_ceil(work.per_thread.max(1)));
+    let (workers, cap) = match TEAM.get() {
+        Some((start, end)) => (start..end, end - start),
+        None => (0..usize::MAX, threads()),
+    };
+    let threads = cap.min(n.div_ceil(work.per_thread.max(1)));
     if threads <= 1 {
         if n > 0 {
             f(0..n);
@@ -60,6 +125,7 @@ pub(super) fn split(n: usize, work: Work, f: impl Fn(Range<usize>) + Sync + Send
     let split = Split {
         grain: work.grain,
         threads,
+        workers,
     };
     global::parallel_for_split(0..n, split, f);
 }
@@ -155,6 +221,72 @@ pub(super) fn fill_into<T: Send>(
     }
     // SAFETY: every slot in `0..n` was written above.
     unsafe { out.set_len(n) };
+}
+
+/// One buffer per team, each bound to its team's NUMA node before anything touches it.
+/// Note: kept from step to step, so a part is bound only when it grows.
+pub(super) struct Placed<T> {
+    parts: Vec<Vec<T>>,
+}
+
+impl<T> Default for Placed<T> {
+    fn default() -> Self {
+        Self { parts: Vec::new() }
+    }
+}
+
+impl<T: Send + Sync> Placed<T> {
+    /// Refills team `t`'s part with `f(t, j)` for `j` in `0..lens[t]`, every team at once on its own threads.
+    pub fn fill(&mut self, lens: &[usize], work: Work, f: impl Fn(usize, usize) -> T + Sync) {
+        assert_eq!(lens.len(), teams().len(), "one length per team");
+        self.parts.resize_with(lens.len(), Vec::new);
+        let parts = Shared::new(&mut self.parts);
+        on_teams(|t| {
+            // SAFETY: each team takes its own part.
+            let part = unsafe { parts.get(t) };
+            part.clear();
+            if part.capacity() < lens[t] {
+                part.reserve(lens[t]);
+                place(part, t);
+            }
+            fill_into(part, lens[t], work, |j| f(t, j));
+        });
+    }
+
+    pub fn part(&self, t: usize) -> &[T] {
+        &self.parts[t]
+    }
+
+    /// How many resident pages were checked, and how many sit off their team's node.
+    #[cfg(test)]
+    pub fn misplaced(&self) -> (usize, usize) {
+        let parts = self.parts.iter().zip(teams());
+        let on_node = parts.filter_map(|(p, team)| Some((p, team.node?)));
+        on_node.fold((0, 0), |(checked, wrong), (p, node)| {
+            let bytes = p.capacity() * size_of::<T>();
+            let (c, w) = numa_mem::verify_residency_single_node(p.as_ptr().cast(), bytes, node)
+                .expect("read page residency");
+            (checked + c, wrong + w)
+        })
+    }
+
+    /// Each team's part, for writing from that team's threads.
+    pub fn shared(&mut self) -> Vec<Shared<'_, T>> {
+        self.parts.iter_mut().map(|p| Shared::new(p)).collect()
+    }
+}
+
+/// Binds the whole allocation of team `t`'s part to the team's node, moving any page already elsewhere.
+fn place<T>(part: &mut Vec<T>, t: usize) {
+    let Some(node) = teams()[t].node else {
+        return;
+    };
+    let bytes = part.capacity() * size_of::<T>();
+    numa_mem::mbind_to_node(part.as_mut_ptr().cast(), bytes, node).unwrap_or_else(|e| {
+        panic!(
+            "binding a physics buffer to node {node} failed: {e}. ENGINE_NO_PIN=1 turns teams off"
+        )
+    });
 }
 
 /// A slice that several threads write, each at indices no other thread touches.
