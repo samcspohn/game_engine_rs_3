@@ -7,10 +7,9 @@ older pools still in the tree are for.
 `init_pinned_thread_pool` before constructing the winit event loop.
 `ENGINE_NUM_THREADS` (or `RAYON_NUM_THREADS`) sets the **total** participant
 count including the external/main caller; the pool receives `(total - 1)`
-worker threads. `ENGINE_NO_PIN=1` is accepted but currently a no-op (the
-simple pool does not pin); the flag is preserved on the CLI for a future
-pinning-capable scheduler. Per project rules, bad configuration panics rather
-than silently falling back.
+worker threads. Workers and main are each pinned to one CPU, see
+[Pinning](#pinning), and `ENGINE_NO_PIN=1` turns that off. Per project rules,
+bad configuration panics rather than silently falling back.
 
 The active scheduler is
 [`engine_core::util::my_thread_pool`](../../crates/engine-core/src/util/my_thread_pool.rs):
@@ -91,3 +90,31 @@ Two first tries cost the 1M-shape scene about 10% of its frame rate.
   barrier loop slowed `sim_update` from about 200 to 260–300 µs in most
   runs, even when nothing was ever taken back. Counting spins instead costs
   nothing.
+
+## Pinning
+
+`ThreadPool::pinned` pins worker `i` to `cpus[i + 1]`, and
+`init_pinned_thread_pool` then pins main to `cpus[0]`. The CPUs are the
+node the engine is confined to, in node order, so the first 64 workers get
+one core each and the rest get the cores' second threads. Threads the
+engine spawns from main afterwards, like `sclk-monitor` and the poke
+socket, call `unpin_current_thread` so they don't share main's CPU. Only
+the mypool backend pins, so another backend needs `ENGINE_NO_PIN=1`.
+
+Unpinned, two of the pool's own threads could land on one CPU, a busy one
+and one spinning while idle. They then took turns in 3 ms time slices.
+That only hurts when a dispatch recruits every CPU, because then nothing is
+spare. Physics on 128 threads showed it as bursts of 100–280 ms steps a few
+times a minute, where 64 threads had none. Main was the last unpinned
+participant, and it caused the same bursts by moving onto a worker's CPU.
+
+At 80,000 boxes in `avbd` on 128 physics threads, over 60 s:
+
+| | p50 step | p99 step | Steps over 80 ms |
+|---|---|---|---|
+| Unpinned | 27.0 ms | 35–133 ms | 3–24 |
+| Workers and main pinned | 27.3 ms | 35.9 ms | 0 |
+
+Pinning also sped up the scenes where nothing stalled. The 1M-shape scene
+went from about 2,245 to 2,277 FPS, and 10,000 physics boxes from about
+2,500 to 5,700 FPS.

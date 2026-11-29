@@ -118,10 +118,13 @@ impl GpuTelemetry {
         let publish = Arc::clone(&now);
         std::thread::Builder::new()
             .name("sclk-monitor".into())
-            .spawn(move || loop {
-                std::thread::sleep(SCLK_PERIOD);
-                if let Some(hz) = read_u64(&path) {
-                    publish.store(hz, Ordering::Relaxed);
+            .spawn(move || {
+                crate::unpin_current_thread();
+                loop {
+                    std::thread::sleep(SCLK_PERIOD);
+                    if let Some(hz) = read_u64(&path) {
+                        publish.store(hz, Ordering::Relaxed);
+                    }
                 }
             })
             .expect("spawn sclk monitor");

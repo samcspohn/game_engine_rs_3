@@ -54,6 +54,8 @@ struct Node {
 const LEAF: usize = 4;
 /// Subtrees with more items than this split at the middle of the curve order, and build their halves on separate threads.
 const PARALLEL: usize = 2048;
+/// Forking stops this many levels down, which is 128 subtrees and under the pool's nesting limit of 8.
+const FORKS: u32 = 7;
 
 type Item = (Aabb, u32);
 
@@ -87,7 +89,7 @@ impl Bvh {
         self.nodes.clear();
         if !self.items.is_empty() {
             self.nodes.resize(node_count(self.items.len()), empty);
-            split(&mut self.nodes, &mut self.items, 0, 0);
+            split(&mut self.nodes, &mut self.items, 0, 0, FORKS);
         }
     }
 
@@ -237,9 +239,9 @@ fn radix_sort(keys: &mut Vec<(u32, u32)>) {
 
 /// Builds the subtree over `items` into `nodes`, whose first node is its root.
 /// `node_base` and `item_base` are where both slices start in the whole tree.
-fn split(nodes: &mut [Node], items: &mut [Item], node_base: usize, item_base: usize) {
-    if items.len() > PARALLEL {
-        return split_middle(nodes, items, node_base, item_base);
+fn split(nodes: &mut [Node], items: &mut [Item], node_base: usize, item_base: usize, forks: u32) {
+    if items.len() > PARALLEL && forks > 0 {
+        return split_middle(nodes, items, node_base, item_base, forks - 1);
     }
     let aabb = items.iter().fold(items[0].0, |a, (b, _)| a.union(*b));
     if items.len() <= LEAF {
@@ -277,13 +279,19 @@ fn split(nodes: &mut [Node], items: &mut [Item], node_base: usize, item_base: us
     };
     let (left, right) = rest.split_at_mut(left_nodes);
     let (li, ri) = items.split_at_mut(mid);
-    split(left, li, node_base + 1, item_base);
-    split(right, ri, node_base + 1 + left_nodes, item_base + mid);
+    split(left, li, node_base + 1, item_base, 0);
+    split(right, ri, node_base + 1 + left_nodes, item_base + mid, 0);
 }
 
 /// Splits items already in curve order at the middle, builds both halves on separate threads,
 /// and bounds the node by its children. So the top of the tree takes no pass over its items.
-fn split_middle(nodes: &mut [Node], items: &mut [Item], node_base: usize, item_base: usize) {
+fn split_middle(
+    nodes: &mut [Node],
+    items: &mut [Item],
+    node_base: usize,
+    item_base: usize,
+    forks: u32,
+) {
     let mid = items.len() / 2;
     let left_nodes = node_count(mid);
     let (root, rest) = nodes.split_first_mut().unwrap();
@@ -304,7 +312,7 @@ fn split_middle(nodes: &mut [Node], items: &mut [Item], node_base: usize, item_b
             |r| {
                 for i in r {
                     let (n, it, nb, ib) = halves[i].lock().take().unwrap();
-                    split(n, it, nb, ib);
+                    split(n, it, nb, ib, forks);
                 }
             },
         );

@@ -122,26 +122,6 @@ pub use scene::{CameraComponent, OrbitController};
 // Pinned static thread pool (engine-core fork-join scheduler)
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Initialise the engine's **global** static thread pool with one worker
-/// per logical core (minus one for the main thread), each pinned to its
-/// assigned core via `core_affinity`. The **main thread is deliberately
-/// left unpinned**: it spins on the dispatch barrier, and a pinned
-/// spinning thread heats its core into throttling while forbidding the
-/// OS from migrating it to a cooler one. Leaving main free to migrate
-/// recovers turbo headroom on low-N / single-core-bound workloads.
-///
-/// Worker pinning eliminates per-frame jitter from the scheduler
-/// bouncing the hot dirty-harvest / scatter-staging workers between
-/// cores and lets the L1/L2 caches retain the SoT staging pages across
-/// frames. Set `ENGINE_NO_PIN=1` to disable worker pinning entirely
-/// (e.g. on laptops, shared CI boxes, or for thermal experiments).
-///
-/// `ENGINE_NUM_THREADS` (alias: `RAYON_NUM_THREADS` for back-compat with
-/// existing benchmark scripts) sets the **total** participant count
-/// (workers + main). Parse strictly — no fallback on a bad value.
-///
-/// Per project rules: **no fallbacks**. If the OS refuses to enumerate
-/// cores, or any pin fails, we panic.
 /// Worker count for the dedicated TRS-staging pool. Override with
 /// `ENGINE_STAGING_THREADS`.
 const STAGING_POOL_THREADS: usize = 16;
@@ -204,6 +184,19 @@ fn staging_pool() -> Option<&'static parallel::Pool> {
     .as_ref()
 }
 
+/// The CPUs the pool is pinned to, so a thread spawned from main can leave main's CPU.
+static POOL_CPUS: std::sync::OnceLock<Vec<usize>> = std::sync::OnceLock::new();
+
+/// Lets a thread spawned from the pinned main thread run on any of the pool's CPUs.
+pub(crate) fn unpin_current_thread() {
+    if let Some(cpus) = POOL_CPUS.get() {
+        engine_core::util::numa::restrict_affinity_to(cpus)
+            .unwrap_or_else(|e| panic!("widening a helper thread's cpus failed: {e}"));
+    }
+}
+
+/// Starts the engine's pool with each worker pinned to one CPU, and main pinned to the one left over.
+/// `ENGINE_NO_PIN=1` leaves every thread unpinned. See docs/notes/thread-pool.md.
 fn init_pinned_thread_pool() {
     use engine_core::util::numa::{self, NumaTopology};
 
@@ -278,12 +271,8 @@ fn init_pinned_thread_pool() {
         }
     }
 
-    // Build a cpuset-filtered NUMA topology so that callers (including
-    // future schedulers that pin) never try to pin to a CPU outside our
-    // allowed set (matters under numactl --cpunodebind, cgroups, or taskset).
-    // The current `my_thread_pool` is simple and does not pin, but we still
-    // honour the topology computation so the worker count derived below
-    // reflects the cpuset-filtered core count.
+    // Filtered by the cpuset, so the worker count and the CPUs the pool pins
+    // to stay inside what numactl, cgroups or taskset allow.
     let core_ids = core_affinity::get_core_ids()
         .expect("core_affinity::get_core_ids() returned None — cannot enumerate logical cores");
     assert!(
@@ -331,9 +320,23 @@ fn init_pinned_thread_pool() {
     // Backend is selected via ENGINE_POOL_BACKEND (mypool | rayon | orx);
     // defaults to the in-tree work-stealing pool.
     let backend = parallel::BackendKind::from_env();
-    let ok = parallel::global::init(backend, n_workers);
+    let cpus: Vec<usize> = topology.concat();
+    let ok = if no_pin {
+        parallel::global::init(backend, n_workers)
+    } else {
+        parallel::global::init_pinned(backend, n_workers, &cpus)
+    };
     assert!(ok, "parallel global pool already initialized");
-    let _ = no_pin; // simple pool doesn't pin; flag preserved for future use.
+    if !no_pin {
+        // Note: main moving onto a busy worker's cpu stalled whole dispatches for a time slice.
+        numa::restrict_affinity_to(&cpus[..1]).unwrap_or_else(|e| {
+            panic!(
+                "pinning main to cpu {} failed: {e}. ENGINE_NO_PIN=1 turns pinning off",
+                cpus[0]
+            )
+        });
+        POOL_CPUS.set(cpus).expect("the pool is started once");
+    }
 
     let n = parallel::global::num_threads();
     println!(

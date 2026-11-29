@@ -789,6 +789,17 @@ impl ThreadPool {
     /// partitioning: each participant runs its seeded slice in one claim
     /// and neither in-job stealing nor cross-job scavenging run.
     pub fn with_options(n_threads: usize, work_stealing: bool) -> Self {
+        Self::build(n_threads, work_stealing, &[])
+    }
+
+    /// Pins worker `i` to `cpus[i + 1]`, wrapping around. The caller stays unpinned, so `cpus[0]` is left for it.
+    /// Note: unpinned, two of the pool's threads could share a CPU. A dispatch then waited a time slice for one.
+    pub fn pinned(n_threads: usize, cpus: &[usize]) -> Self {
+        assert!(!cpus.is_empty(), "a pinned pool needs at least one CPU");
+        Self::build(n_threads, true, cpus)
+    }
+
+    fn build(n_threads: usize, work_stealing: bool, cpus: &[usize]) -> Self {
         assert!(
             n_threads >= 1,
             "ThreadPool requires at least 1 participant (the calling thread)"
@@ -862,9 +873,17 @@ impl ThreadPool {
         let mut handles = Vec::with_capacity(n_workers);
         for i in 0..n_workers {
             let shared = shared.clone();
+            let cpu = (!cpus.is_empty()).then(|| cpus[(i + 1) % cpus.len()]);
             let h = thread::Builder::new()
                 .name(format!("my-thread-pool-{i}"))
-                .spawn(move || worker_main(i + 1, shared))
+                .spawn(move || {
+                    if let Some(c) = cpu {
+                        crate::util::numa::restrict_affinity_to(&[c]).unwrap_or_else(|e| {
+                            panic!("pinning worker {i} to cpu {c} failed: {e}. ENGINE_NO_PIN=1 turns pinning off")
+                        });
+                    }
+                    worker_main(i + 1, shared)
+                })
                 .expect("spawn worker thread");
             handles.push(h);
         }
@@ -1584,6 +1603,18 @@ mod tests {
 
     /// Stealing also fires when the *stall* is on a worker's slice
     /// rather than main's. Symmetric counterpart to the test above.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_pinned_pools_workers_each_run_on_one_of_its_cpus() {
+        let cpus = crate::util::numa::current_affinity().unwrap();
+        let pool = ThreadPool::pinned(3, &cpus);
+        let (tx, rx) = std::sync::mpsc::channel();
+        pool.spawn_background(move || tx.send(crate::util::numa::current_affinity()).unwrap());
+        let mine = rx.recv().unwrap().unwrap();
+        assert_eq!(mine.len(), 1);
+        assert!(cpus.contains(&mine[0]));
+    }
+
     #[test]
     fn dispatches_on_more_workers_than_cpus_still_visit_every_item_once() {
         // Note: oversubscribed so some members start late and get taken back.

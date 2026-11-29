@@ -5,6 +5,7 @@
 use std::time::{Duration, Instant};
 
 use clap::Parser;
+use engine_core::util::numa;
 use engine_core::util::parallel::{BackendKind, global};
 use engine_physics::{BodyDesc, BodyKind, PhysicsBackend, STEP, Shape, ShapeDesc, backends};
 use glam::{Quat, Vec3};
@@ -15,6 +16,9 @@ struct Args {
     bodies: u32,
     #[arg(long, default_value_t = 600)]
     steps: u32,
+    /// Splits the bodies into this many separate piles on a square grid.
+    #[arg(long, default_value_t = 1)]
+    piles: u32,
     /// Only this backend. Every registered one by default.
     #[arg(long)]
     backend: Option<String>,
@@ -37,19 +41,26 @@ fn body(kind: BodyKind, position: Vec3, half_extents: Vec3) -> BodyDesc {
     }
 }
 
-/// A cube of boxes, a little apart and slightly rotated so it does not land flat.
-fn build(b: &mut dyn PhysicsBackend, n: u32) {
-    let side = (n as f32).cbrt().ceil() as u32;
-    let ground = Vec3::new(side as f32 * 4.0, 1.0, side as f32 * 4.0);
+/// Cubes of boxes on a square grid, a little apart and slightly rotated so they do not land flat.
+fn build(b: &mut dyn PhysicsBackend, n: u32, piles: u32) {
+    let per = n.div_ceil(piles);
+    let side = (per as f32).cbrt().ceil() as u32;
+    let grid = (piles as f32).sqrt().ceil() as u32;
+    // Note: a pile spreads as it collapses, so piles sit two widths apart to stay separate.
+    let gap = side as f32 * 2.5 * 2.0;
+    let ground = Vec3::new((grid * side) as f32 * 4.0, 1.0, (grid * side) as f32 * 4.0);
     b.insert(n, &body(BodyKind::Fixed, Vec3::new(0.0, -1.0, 0.0), ground));
     for i in 0..n {
-        let (x, y, z) = (i % side, i / side / side, (i / side) % side);
+        let (pile, j) = (i / per, i % per);
+        let centre = |c: u32| (c as f32 - (grid - 1) as f32 * 0.5) * gap;
+        let (x, y, z) = (j % side, j / side / side, (j / side) % side);
         let at = |c: u32| (c as f32 - side as f32 * 0.5) * 2.5;
-        let mut desc = body(
-            BodyKind::Dynamic,
-            Vec3::new(at(x), 2.0 + y as f32 * 2.5, at(z)),
-            Vec3::splat(0.5),
+        let position = Vec3::new(
+            centre(pile % grid) + at(x),
+            2.0 + y as f32 * 2.5,
+            centre(pile / grid) + at(z),
         );
+        let mut desc = body(BodyKind::Dynamic, position, Vec3::splat(0.5));
         desc.rotation = Quat::from_rotation_y(i as f32 * 0.37) * Quat::from_rotation_x(0.2);
         b.insert(i, &desc);
     }
@@ -68,11 +79,13 @@ fn main() {
             .expect("ENGINE_NUM_THREADS must be a positive integer"),
         Err(_) => std::thread::available_parallelism().map_or(1, |n| n.get()),
     };
-    global::init(BackendKind::from_env(), threads.max(2) - 1);
+    // Note: pinned like the engine's pool, so the numbers match the game.
+    let cpus = numa::current_affinity().expect("read the cpu affinity");
+    global::init_pinned(BackendKind::from_env(), threads.max(2) - 1, &cpus);
     println!("engine pool: {} threads", global::num_threads());
     println!(
-        "{} bodies, {} steps of {:.4} s",
-        args.bodies, args.steps, STEP
+        "{} bodies in {} piles, {} steps of {:.4} s",
+        args.bodies, args.piles, args.steps, STEP
     );
     println!(
         "{:<12} {:>9} {:>9} {:>9} {:>9} {:>9} {:>9} {:>9}",
@@ -84,7 +97,7 @@ fn main() {
         }
         let mut b = (backend.make)();
         let t = Instant::now();
-        build(b.as_mut(), args.bodies);
+        build(b.as_mut(), args.bodies, args.piles);
         let insert = t.elapsed();
         let mut steps = Vec::with_capacity(args.steps as usize);
         let mut moved = Duration::ZERO;

@@ -83,6 +83,5 @@ impl Physics
   pub fn new(backend: backend::Backend) -> Self
   pub fn backend_name(&self) -> &'static str
 impl System for Physics
-impl Physics
 impl Trace
 ```

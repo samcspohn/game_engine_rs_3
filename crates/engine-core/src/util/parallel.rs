@@ -149,6 +149,16 @@ impl Pool {
         }
     }
 
+    /// A pool whose workers are each pinned to one of `cpus` (see `ThreadPool::pinned`).
+    /// Note: only the mypool backend pins, so another backend panics rather than run unpinned.
+    pub fn pinned(kind: BackendKind, num_threads: usize, cpus: &[usize]) -> Self {
+        assert!(
+            kind == BackendKind::MyPool,
+            "only the mypool backend can pin workers, set ENGINE_NO_PIN=1 to run {kind:?}"
+        );
+        Pool::MyPool(my_thread_pool::ThreadPool::pinned(num_threads, cpus))
+    }
+
     /// Backend-specific options. `work_stealing` currently only applies to
     /// [`BackendKind::MyPool`] (see `ThreadPool::with_options`); passing
     /// `false` with any other backend panics so the A/B toggle can't be
@@ -302,6 +312,11 @@ pub mod global {
     /// loudly (no silent fallback).
     pub fn init(kind: BackendKind, num_threads: usize) -> bool {
         POOL.set(Pool::new(kind, num_threads)).is_ok()
+    }
+
+    /// `init`, with each worker pinned to one of `cpus` (see [`Pool::pinned`]).
+    pub fn init_pinned(kind: BackendKind, num_threads: usize, cpus: &[usize]) -> bool {
+        POOL.set(Pool::pinned(kind, num_threads, cpus)).is_ok()
     }
 
     /// Initialise with backend-specific options (see [`Pool::with_options`]).

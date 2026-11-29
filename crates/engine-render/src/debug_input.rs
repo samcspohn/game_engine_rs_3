@@ -110,6 +110,7 @@ pub(crate) fn start() {
     std::thread::Builder::new()
         .name("poke".into())
         .spawn(move || {
+            crate::unpin_current_thread();
             for stream in listener.incoming().flatten() {
                 // One connection per command, so a wedged client cannot
                 // hold the channel.

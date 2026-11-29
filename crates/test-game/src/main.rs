@@ -70,6 +70,10 @@ struct Args {
     /// Drop this many physics cubes onto a ground plane instead.
     #[arg(long)]
     physics: Option<u32>,
+
+    /// Splits the physics cubes into this many separate piles on a square grid.
+    #[arg(long, default_value_t = 1)]
+    piles: u32,
 }
 
 // ─── Scene construction ─────────────────────────────────────────────────────
@@ -138,29 +142,39 @@ fn build_grid_scene(n: usize, static_scene: bool, root: &WorldHandle) {
     // root
 }
 
-fn build_physics_scene(n: u32, root: &WorldHandle) {
+fn build_physics_scene(n: u32, piles: u32, root: &WorldHandle) {
     use engine::physics::{BoxCollider, RigidBody};
-    let side = (n as f32).cbrt().ceil() as u32;
+    let per = n.div_ceil(piles);
+    let side = (per as f32).cbrt().ceil() as u32;
+    let grid = (piles as f32).sqrt().ceil() as u32;
+    // Note: a pile spreads as it collapses, so piles sit two widths apart to stay separate.
+    let gap = side as f32 * 3.0 * 2.0;
     let ground = _Transform {
         position: Vec3::new(0.0, -1.0, 0.0),
-        scale: Vec3::new(side as f32 * 4.0, 1.0, side as f32 * 4.0),
+        scale: Vec3::new((grid * side) as f32 * 4.0, 1.0, (grid * side) as f32 * 4.0),
         .._Transform::default()
     };
     root.spawn(ground, |mut e| {
         e.add_component(MeshRenderer::new(SHAPE_PATHS[0]))
             .add_component(BoxCollider::default());
     });
-    let distance = side as f32 * 8.0;
+    let distance = (grid * side) as f32 * 8.0;
     root.spawn(_Transform::default(), move |mut e| {
         let mut orbit = OrbitController::new();
         (orbit.target, orbit.distance) = (Vec3::new(0.0, side as f32, 0.0), distance);
         e.add_component(orbit).add_component(CameraComponent::new());
     });
     for i in 0..n {
-        let (x, y, z) = (i % side, i / side / side, (i / side) % side);
+        let (pile, j) = (i / per, i % per);
+        let centre = |c: u32| (c as f32 - (grid - 1) as f32 * 0.5) * gap;
+        let (x, y, z) = (j % side, j / side / side, (j / side) % side);
         let at = |c: u32| (c as f32 - side as f32 * 0.5) * 3.0;
         let t = _Transform {
-            position: Vec3::new(at(x), 2.0 + y as f32 * 3.0, at(z)),
+            position: Vec3::new(
+                centre(pile % grid) + at(x),
+                2.0 + y as f32 * 3.0,
+                centre(pile / grid) + at(z),
+            ),
             rotation: Quat::from_rotation_y(i as f32 * 0.37) * Quat::from_rotation_x(0.2),
             scale: Vec3::splat(0.5),
             .._Transform::default()
@@ -245,7 +259,7 @@ fn main() {
     // asked for — which is what makes the editor's play button and this
     // binary show the same thing.
     match args.shapes {
-        _ if let Some(n) = args.physics => build_physics_scene(n, &root),
+        _ if let Some(n) = args.physics => build_physics_scene(n, args.piles, &root),
         1 => load_startup(&root),
         n => {
             build_grid_scene(n, args.static_scene, &root);

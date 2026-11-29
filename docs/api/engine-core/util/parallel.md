@@ -17,6 +17,7 @@ pub enum Pool
   MyPool(my_thread_pool::ThreadPool), Rayon(rayon::ThreadPool), RayonBroadcast(rayon::ThreadPool), Orx {
 impl Pool
   pub fn new(kind: BackendKind, num_threads: usize) -> Self
+  pub fn pinned(kind: BackendKind, num_threads: usize, cpus: &[usize]) -> Self
   pub fn with_options(kind: BackendKind, num_threads: usize, work_stealing: bool) -> Self
   pub fn backend(&self) -> BackendKind
   pub fn num_threads(&self) -> usize
@@ -24,6 +25,7 @@ impl Pool
   pub fn parallel_for_split<F>(&self, range: Range<usize>, split: Split, body: F) where F: Fn(Range<usize>) + Sync + Send,
   pub fn spawn_background<F>(&self, f: F) where F: FnOnce() + Send + 'static,
   pub fn init(kind: BackendKind, num_threads: usize) -> bool
+  pub fn init_pinned(kind: BackendKind, num_threads: usize, cpus: &[usize]) -> bool
   pub fn init_with_options(kind: BackendKind, num_threads: usize, work_stealing: bool) -> bool
   pub fn pool() -> &'static Pool
   pub fn is_initialized() -> bool

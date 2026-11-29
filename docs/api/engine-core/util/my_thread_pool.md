@@ -16,6 +16,7 @@ pub struct ThreadPool
 impl ThreadPool
   pub fn new(n_threads: usize) -> Self
   pub fn with_options(n_threads: usize, work_stealing: bool) -> Self
+  pub fn pinned(n_threads: usize, cpus: &[usize]) -> Self
   pub fn num_threads(&self) -> usize
   pub fn work_stealing(&self) -> bool
   pub fn background_cap(&self) -> usize

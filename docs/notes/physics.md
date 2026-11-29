@@ -69,6 +69,9 @@ interpolates between steps yet.
 - `ENGINE_PHYSICS_TRACE=1` prints the step time, steps per frame and
   write-back time per world every 2 s in a running game.
 - `cargo run -r -p test-game -- --physics 1000` is the same scene on screen.
+- `--piles N` on either splits the boxes into N separate piles on a square
+  grid, two pile widths apart so they land as separate islands.
+  `--bodies 1000000 --piles 1024` is the million-body bench.
 
 `rapier-parallel` is on by default. `ENGINE_PHYSICS_THREADS=N` sizes rapier's
 thread pool, and it defaults to 32. It also caps how many engine pool
@@ -188,8 +191,9 @@ every pile size. The pool's default grain of 256 was too coarse to steal
 from, so a thread steals 8 constraints, 64 bodies or 16 leaves at a time.
 
 `ENGINE_PHYSICS_THREADS` caps the recruits. It defaults to one thread per
-core, so 64 on this machine, because a core's second thread made every pile
-slower. In the bench on one node, the settled pile takes this long:
+core, so 64 on this machine. The table below was measured before the pool
+pinned its threads, when a core's second thread made every pile slower. In
+the bench on one node, the settled pile takes this long:
 
 | Bodies | 16 threads | 32 | 64 | 96 | 127 |
 |---|---|---|---|---|---|
@@ -278,8 +282,38 @@ At first, all 128 threads made a step take 45–190 ms, with frames near
   and at 128 threads every worker slept on it 6–12 times a step. Chunks now
   claim a slot with an atomic counter.
 
-In the game at 10,000 boxes, 128 threads still gives frames near 10 FPS at
-worst, while 64 gives a step of 8–9 ms and FPS readings above 1,500.
+In the game at 10,000 boxes, 128 threads still gave frames near 10 FPS at
+worst, while 64 gave a step of 8–9 ms and FPS readings above 1,500. Pinning
+the pool's threads fixed the rest ([thread-pool](thread-pool.md#pinning)).
+Pinned, the bench's settled 80,000-box pile takes this long:
+
+| Threads | `native` | `avbd` |
+|---|---|---|
+| 64 | 43.6 ms | 28.8 ms |
+| 128 | 43.5 ms | 27.6 ms |
+
+128 is a little faster from 40,000 boxes up and a little slower below.
+In the game at 80,000 `avbd` boxes it gives 33 FPS against 31.
+
+A million boxes in 1,024 piles of about 1,000 (`--bodies 1000000 --piles
+1024`), settled:
+
+| Run | `native` | `avbd` |
+|---|---|---|
+| Node 0, 128 threads | 489 ms | 300 ms |
+| Both sockets, 256 threads | 663 ms | 438 ms |
+| Both sockets, 256 threads, `numactl --interleave=all` | 566 ms | 351 ms |
+| Both sockets, 256-thread pool, physics on 128 | | 284 ms |
+
+The second socket makes the step slower, with p95 spikes past 600 ms. A
+bigger pool alone costs nothing, as the last row shows, because physics
+then recruits only node 0's threads. The cost is node 1's threads working
+on memory that main allocated on node 0, and sharing cache lines across the
+link. Interleaving the pages halves the first cost but makes node 0's
+threads pay it too.
+
+At this size the tree build forked deeper than the pool's nesting limit of
+8, so forking now stops 7 levels down, at 128 subtrees.
 
 The bench isn't confined to one socket the way the engine is, and memory
 shared across the two sockets made it scale badly. Run it under `numactl
