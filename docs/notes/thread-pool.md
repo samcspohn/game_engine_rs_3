@@ -115,6 +115,13 @@ own share of the solve and its own memory
 ([physics](physics.md#one-solver-per-socket)). An unpinned pool is one team
 with no node.
 
+`global::slot()` gives the calling thread a number no other thread holds
+while it runs pool work. A mypool worker keeps its participant number for
+life, a rayon thread is its index plus one, and every thread outside the
+pool is 0. So a buffer per slot is written by one thread only, and on a
+pinned pool it stays on that thread's node. Physics keeps its contacts that
+way ([physics](physics.md#shared-phases-on-both-sockets)).
+
 Unpinned, two of the pool's own threads could land on one CPU, a busy one
 and one spinning while idle. They then took turns in 3 ms time slices.
 That only hurts when a dispatch recruits every CPU, because then nothing is

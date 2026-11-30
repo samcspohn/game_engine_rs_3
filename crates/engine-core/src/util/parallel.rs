@@ -179,6 +179,17 @@ impl Pool {
         }
     }
 
+    /// A number below `num_threads() + 1` that only the calling thread holds while it runs this pool's work.
+    /// Note: every thread outside the pool is 0, so only one of them may use a slot's data at a time.
+    pub fn slot(&self) -> usize {
+        match self {
+            Pool::MyPool(p) => p.slot(),
+            Pool::Rayon(p) | Pool::RayonBroadcast(p) | Pool::Orx { pool: p } => {
+                p.current_thread_index().map_or(0, |i| i + 1)
+            }
+        }
+    }
+
     pub fn backend(&self) -> BackendKind {
         match self {
             Pool::MyPool(_) => BackendKind::MyPool,
@@ -381,6 +392,11 @@ pub mod global {
         pool().num_threads()
     }
 
+    /// See [`Pool::slot`].
+    pub fn slot() -> usize {
+        pool().slot()
+    }
+
     #[inline]
     pub fn parallel_for<F>(range: Range<usize>, body: F)
     where
@@ -477,6 +493,22 @@ mod tests {
                     assert_eq!(c, 1, "{kind:?}: index {i} visited {c} times (n = {n})");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn each_slot_belongs_to_one_thread_all_backends() {
+        for kind in BACKENDS {
+            let pool = Pool::new(kind, 4);
+            let seen = std::sync::Mutex::new(std::collections::HashMap::new());
+            pool.parallel_for(0..4096, |r| {
+                let slot = pool.slot();
+                assert!(slot <= pool.num_threads(), "{kind:?}: slot {slot}");
+                let me = std::thread::current().id();
+                let owner = *seen.lock().unwrap().entry(slot).or_insert(me);
+                assert_eq!(owner, me, "{kind:?}: two threads hold slot {slot}");
+                std::hint::black_box(r);
+            });
         }
     }
 

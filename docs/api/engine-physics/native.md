@@ -33,6 +33,23 @@ impl Manifold
 impl Poly
 ```
 
+### crates/engine-physics/src/native/contacts.rs
+
+```rust
+impl Contacts
+  pub fn search(&mut self, n: usize, work: Work, f: impl Fn(Range<usize>, &mut Vec<Contact>) + Sync)
+  pub fn len(&self) -> usize
+  pub fn parts(&self) -> usize
+  pub fn part(&self, p: usize) -> &[Contact]
+  pub fn first(&self, p: usize) -> usize
+  pub fn get(&self, i: usize) -> &Contact
+  pub fn range(&self, r: Range<usize>) -> impl Iterator<Item = (usize, &Contact)>
+  pub fn iter(&self) -> impl Iterator<Item = &Contact>
+  pub fn shared(&mut self) -> Writer<'_>
+impl Writer<'_>
+  pub unsafe fn get(&self, i: usize) -> &mut Contact
+```
+
 ### crates/engine-physics/src/native/mod.rs
 
 ```rust

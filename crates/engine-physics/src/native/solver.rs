@@ -5,6 +5,7 @@ use std::ops::Range;
 
 use glam::{Mat3, Quat, Vec3};
 
+use super::contacts::Contacts;
 use super::{Body, Contact, SLOP};
 use crate::backend::BodyKind;
 use crate::par::{self, Shared};
@@ -172,7 +173,7 @@ pub(super) fn solve(
     scratch: &mut Scratch,
     bodies: &mut [Body],
     awake: &[u32],
-    contacts: &mut [Contact],
+    contacts: &mut Contacts,
     gravity: Vec3,
     dt: f32,
 ) {
@@ -220,7 +221,7 @@ pub(super) fn solve(
     let (order, colors) = color(contacts, &slot, &inv_mass);
     let cs = &mut scratch.constraints;
     par::fill_into(cs, order.len(), par::CONSTRAINTS, |k| {
-        let c = &contacts[order[k] as usize];
+        let c = contacts.get(order[k] as usize);
         let (a, b) = (slot[c.a as usize], slot[c.b as usize]);
         let ends = Ends {
             ma: inv_mass[a],
@@ -266,7 +267,7 @@ pub(super) fn solve(
         });
     }
     each_color(cs, &colors, |c| restitution(c, &vs));
-    let out = Shared::new(contacts);
+    let out = contacts.shared();
     par::split(cs.len(), par::CONSTRAINTS, |r| {
         for k in r {
             let c = &cs[k];
@@ -294,7 +295,7 @@ pub(super) fn solve(
 
 /// Orders contacts by color, so that no two of one color share a moving body.
 /// Returns the order and each color's range. The last range holds what didn't fit.
-fn color(contacts: &[Contact], slot: &[usize], inv_mass: &[f32]) -> (Vec<u32>, Vec<Range<usize>>) {
+fn color(contacts: &Contacts, slot: &[usize], inv_mass: &[f32]) -> (Vec<u32>, Vec<Range<usize>>) {
     let mut used = vec![0u64; inv_mass.len()];
     let mut count = [0usize; MAX_COLORS + 1];
     let colors: Vec<u8> = contacts

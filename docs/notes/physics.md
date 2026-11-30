@@ -372,9 +372,64 @@ team's node, and a 1M run checked up to 174,000 pages with none off.
 | Two independent 500k runs, one per socket | 153–158 ms |
 
 Splitting the work without moving its memory made it slower, because node
-1's team read everything across the link. The rest of the gap to two
-independent runs is in the shared phases. Trees, pairs, coloring and sleep
-still run over both sockets on memory that main placed.
+1's team read everything across the link.
+
+### Shared phases on both sockets
+
+Timing each phase against 500k boxes on one socket alone showed which ones
+didn't gain from the second socket. Those took twice as long at 1M, and
+nearly all of them held a pass over every body on main.
+
+| Phase, 1M settled | Before | After | 500k alone |
+|---|---|---|---|
+| Awake tree | 20 ms | 10–11 ms | 6.2 ms |
+| Pairs and contacts | 37–39 ms | 36–37 ms | 31 ms |
+| `avbd` coloring | 18–19 ms | 7–9 ms | 5.1 ms |
+| Sleep | 11 ms | 5.5 ms | 3.1 ms |
+| Tree order | 5.6 ms | 1.6 ms | 0.7 ms |
+| Warm-start rebuild | 4.6 ms | 1.8 ms | 0.8 ms |
+| Step | 224–233 ms | 192–196 ms | 140 ms |
+
+- **One-thread passes.** Tree order, the body-to-slot maps of `avbd` and
+  sleep, sleep's island scan and its atomics, and the coloring's counting
+  sort each walked every body on main. They are parallel now.
+- **Node counts.** The tree counted a subtree's nodes by walking it, so its
+  top took 2.4 million calls on main at 1M boxes. Each level of a median
+  split has only two sizes, so a count now takes one step a level. The node
+  array is also kept between steps, because the build writes every node.
+- **Radix prefix.** The curve sort summed 256 digits across 977 chunks on
+  one thread, 5 ms a step. Each digit now sums its own column.
+- **Warm runs.** The warm cache cleared a run slot for every possible leaf
+  each step, 32 MB. A run left over from an older step now fails a check
+  instead, because its first contact belongs to another leaf.
+- **Coloring rounds.** A settled million-box pile takes about 9.5 rounds a
+  step. Only the first round looks at every body now, as
+  [coloring](#the-avbd-backend) says. One run in three spent 72–90 ms
+  coloring with the same rounds as the others. The likely cause was every
+  thread storing to one shared `changed` flag, and that flag is gone.
+- **Placing `bodies` didn't help.** Moving each page of `bodies` and its
+  colliders to the node of the team using it changed no phase measurably.
+
+### Contacts in each thread's buffer
+
+Pairs used to spend 28 ms searching and 8.6 ms copying 1.9 million contacts
+of 272 bytes out of each thread's list into one. That copy was
+bandwidth-bound, so `native/contacts.rs` now leaves them where they were
+found.
+
+- **One buffer per thread slot.** A search call appends to the buffer of
+  the thread running it ([thread-pool](thread-pool.md#pinning)), and records
+  its run as a part. Parts sorted by their first leaf give the same order
+  as before, on any thread count. A pinned thread writes its buffer first,
+  so its contacts sit on its own node.
+- **Two sets of buffers.** Last step's contacts stay readable for the warm
+  start while this step's are found, and the two swap each step.
+- **Indexing.** Passes over contacts walk the parts in order. A contact
+  looked up by its index finds its part by binary search, among about two
+  thousand. The warm cache keeps a leaf's run as its part, start and length,
+  because one search call always covers whole leaves.
+- **Cost.** Pairs went from 37 to 30 ms and `avbd`'s force writeback from
+  9.5 to 8 ms. Sleep and constraint setup each took about 0.4 ms more.
 
 ## The avbd backend
 
@@ -402,7 +457,9 @@ step per frame with 6 iterations and no substeps.
   rank is a hash of the body's serial, and each step starts from last step's
   colors. That cut coloring from 12 rounds to about 2 and from 16% of the
   step to 1.5%. Lists are sorted, so results don't depend on the thread
-  count.
+  count. Only a body ranked below one that changed can change next round,
+  so after the first round only those are looked at. The colors follow from
+  the ranks alone, so they come out the same.
 - **Memory.** A contact point is 60 bytes, against about 226 in `native`.
 
 The paper's settings, with two changes found on a 20-box stack and a
@@ -413,7 +470,7 @@ The paper's settings, with two changes found on a 20-box stack and a
 | α | 0.95 | 0.99 eased overlap out too slowly and the stack's bottom box sank |
 | γ | 0.999 | 0.99 lost 5% of every contact's force a step, so a box sank 5 cm |
 | β | 10⁴ per m | the reference demo's value. The paper's 10 is for its own units |
-| iterations | 6 | at 4 the 20-box stack leaned 24 cm, at 6 and 8 it stood straight |
+| iterations | 6 | at 4 the 20-box stack leaned 24 cm, at 6 and 8 it stood straight. 4 took a settled 1M-box bench step from 194 to 172 ms |
 
 A carried-over force is still scaled by αγ as the paper says. Scaling it by
 γ alone toppled the stack.

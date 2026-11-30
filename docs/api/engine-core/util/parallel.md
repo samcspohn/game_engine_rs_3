@@ -19,6 +19,7 @@ impl Pool
   pub fn new(kind: BackendKind, num_threads: usize) -> Self
   pub fn pinned(kind: BackendKind, num_threads: usize, cpus: &[usize]) -> Self
   pub fn with_options(kind: BackendKind, num_threads: usize, work_stealing: bool) -> Self
+  pub fn slot(&self) -> usize
   pub fn backend(&self) -> BackendKind
   pub fn num_threads(&self) -> usize
   pub fn parallel_for<F>(&self, range: Range<usize>, body: F) where F: Fn(Range<usize>) + Sync + Send,
@@ -33,6 +34,7 @@ pub fn init_with_options(kind: BackendKind, num_threads: usize, work_stealing: b
 pub fn pool() -> &'static Pool
 pub fn is_initialized() -> bool
 pub fn num_threads() -> usize
+pub fn slot() -> usize
 pub fn parallel_for<F>(range: Range<usize>, body: F) where F: Fn(Range<usize>) + Sync + Send,
 pub fn parallel_for_split<F>(range: Range<usize>, split: Split, body: F) where F: Fn(Range<usize>) + Sync + Send,
 pub fn spawn_background<F>(f: F) where F: FnOnce() + Send + 'static,

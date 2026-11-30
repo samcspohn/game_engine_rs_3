@@ -6,10 +6,11 @@
 
 use std::f32::consts::PI;
 use std::ops::Range;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use glam::{Mat3, Quat, Vec3};
 
+use super::contacts::Contacts;
 use super::{Body, Contact, SLOP};
 use crate::backend::BodyKind;
 use crate::par::{self, Placed, Shared};
@@ -154,15 +155,12 @@ pub(super) fn solve(
     scratch: &mut Scratch,
     bodies: &mut [Body],
     awake: &[u32],
-    contacts: &mut [Contact],
+    contacts: &mut Contacts,
     gravity: Vec3,
     dt: f32,
 ) {
     // Index 0 stands in for every body that doesn't move this step.
-    let mut slot = vec![0u32; bodies.len()];
-    for (k, &i) in awake.iter().enumerate() {
-        slot[i as usize] = k as u32 + 1;
-    }
+    let slot = par::invert(bodies.len(), 0, awake, |k| k as u32 + 1);
     let n = awake.len() + 1;
     let body = |k: usize| (k > 0).then(|| &bodies[awake[k - 1] as usize]);
     let solved = |b: &Body| b.kind == BodyKind::Dynamic && b.inv_mass > 0.0;
@@ -235,18 +233,22 @@ pub(super) fn solve(
     });
 
     // Note: a contact goes to the team of its first solved body, so most of a team's contacts stay home.
-    let owner = par::fill(contacts.len(), par::BODIES, |i| {
-        let (a, b) = (slot[contacts[i].a as usize], slot[contacts[i].b as usize]);
-        cut.team(if solved(a) { a } else { b } as usize) as u8
+    let owner: Vec<u8> = par::collect(contacts.len(), par::BODIES, |r| {
+        let team = |c: &Contact| {
+            let (a, b) = (slot[c.a as usize], slot[c.b as usize]);
+            cut.team(if solved(a) { a } else { b } as usize) as u8
+        };
+        contacts.range(r).map(|(_, c)| team(c)).collect()
     });
-    let mut picks: Vec<Vec<u32>> = vec![Vec::new(); teams];
+    let contacts_now = &*contacts;
+    let mut picks: Vec<Vec<(u32, &Contact)>> = vec![Vec::new(); teams];
     {
         let out = Shared::new(&mut picks);
         par::on_teams(|t| {
             let mine = par::collect(owner.len(), par::BODIES, |r| {
-                r.filter(|&i| owner[i] as usize == t)
-                    .map(|i| i as u32)
-                    .collect()
+                let all = contacts_now.range(r);
+                let mine = all.filter(|(i, _)| owner[*i] as usize == t);
+                mine.map(|(i, c)| (i as u32, c)).collect()
             });
             // SAFETY: each team writes its own list.
             unsafe { *out.get(t) = mine };
@@ -254,8 +256,7 @@ pub(super) fn solve(
     }
     let picked: Vec<usize> = picks.iter().map(Vec::len).collect();
     constraints.fill(&picked, par::CONSTRAINTS, |t, j| {
-        let i = picks[t][j];
-        let c = &contacts[i as usize];
+        let (i, c) = picks[t][j];
         let (a, b) = (slot[c.a as usize], slot[c.b as usize]);
         let at = (bodies[c.a as usize].position, bodies[c.b as usize].position);
         prepare(c, i, a, b, at)
@@ -300,7 +301,8 @@ pub(super) fn solve(
             .collect(),
     };
     let inv_h2 = 1.0 / (dt * dt);
-    for _ in 0..ITERATIONS {
+    let iterations: u32 = std::env::var("ITERS").map_or(ITERATIONS, |v| v.parse().unwrap());
+    for _ in 0..iterations {
         {
             let xs = x.shared();
             // SAFETY: a neighbour never has this body's color, so no one writes these now.
@@ -359,7 +361,8 @@ pub(super) fn solve(
         });
     }
 
-    let out = Shared::new(contacts);
+    drop(picks);
+    let out = contacts.shared();
     par::on_teams(|t| {
         let cs = constraints.part(t);
         par::split(cs.len(), par::CONSTRAINTS, |r| {
@@ -541,54 +544,93 @@ fn color<'a>(
     edges: &(impl Fn(usize) -> &'a [Edge] + Sync),
 ) -> (Vec<u32>, Vec<Range<usize>>) {
     let n = rank.len();
-    let mut next = vec![0u32; n];
-    loop {
-        let changed = AtomicBool::new(false);
-        let out = Shared::new(&mut next);
+    let lowest = |k: usize, now: &[u32], seen: &mut Vec<u32>| {
+        seen.clear();
+        let above = edges(k).iter().filter(|e| rank[e.other as usize] > rank[k]);
+        seen.extend(above.map(|e| now[e.other as usize]));
+        seen.sort_unstable();
+        seen.iter().fold(0, |c, &s| if s == c { c + 1 } else { c })
+    };
+    // Note: only a body ranked below one that changed can change next, so later rounds look at those alone.
+    let mut todo = par::fill(n, par::BODIES, |k| k as u32);
+    let queued = par::fill(n, par::BODIES, |_| AtomicU32::new(0));
+    for round in 1.. {
         let now = &*col;
-        par::split(n, par::BODIES, |r| {
+        let changes: Vec<(u32, u32)> = par::collect(todo.len(), par::BODIES, |r| {
             let mut seen = Vec::new();
-            for k in r {
-                seen.clear();
-                let above = edges(k).iter().filter(|e| rank[e.other as usize] > rank[k]);
-                seen.extend(above.map(|e| now[e.other as usize]));
-                seen.sort_unstable();
-                let mut c = 0;
-                for &s in &seen {
-                    if s == c {
-                        c += 1;
-                    } else if s > c {
-                        break;
-                    }
-                }
-                if c != now[k] {
-                    changed.store(true, Ordering::Relaxed);
-                }
-                // SAFETY: the pool hands out each body once.
-                unsafe { out.write(k, c) };
-            }
+            let mut new = |&k: &u32| Some((k, lowest(k as usize, now, &mut seen)));
+            todo[r]
+                .iter()
+                .filter_map(|k| new(k).filter(|&(k, c)| c != now[k as usize]))
+                .collect()
         });
-        std::mem::swap(col, &mut next);
-        if !changed.into_inner() {
+        if changes.is_empty() {
             break;
         }
+        let out = Shared::new(col);
+        par::split(changes.len(), par::BODIES, |r| {
+            for &(k, c) in &changes[r] {
+                // SAFETY: a body changes at most once a round.
+                unsafe { out.write(k as usize, c) };
+            }
+        });
+        todo = par::collect(changes.len(), par::BODIES, |r| {
+            let below = changes[r].iter().flat_map(|&(k, _)| {
+                let lower = edges(k as usize)
+                    .iter()
+                    .filter(move |e| rank[e.other as usize] < rank[k as usize]);
+                lower.map(|e| e.other)
+            });
+            below
+                .filter(|&j| queued[j as usize].swap(round, Ordering::Relaxed) != round)
+                .collect()
+        });
     }
-    let solved = |k: &usize| rank[*k] > 0;
-    let colors = col.iter().max().map_or(0, |&c| c as usize + 1);
-    let mut start = vec![0usize; colors + 1];
-    for k in (0..n).filter(solved) {
-        start[col[k] as usize + 1] += 1;
+    // Note: a counting sort over chunks, so each color keeps its bodies in order.
+    const CHUNK: usize = 1024;
+    let one = par::Work {
+        grain: 1,
+        per_thread: 4,
+    };
+    let part = |c: usize| (c * CHUNK..((c + 1) * CHUNK).min(n)).filter(|&k| rank[k] > 0);
+    let col = &*col;
+    let counts = par::fill(n.div_ceil(CHUNK), one, |c| {
+        let mut h = Vec::new();
+        for k in part(c) {
+            let color = col[k] as usize;
+            if h.len() <= color {
+                h.resize(color + 1, 0);
+            }
+            h[color] += 1;
+        }
+        h
+    });
+    let colors = counts.iter().map(Vec::len).max().unwrap_or(0);
+    let (mut at, mut start, mut sum) = (vec![vec![0u32; colors]; counts.len()], Vec::new(), 0);
+    for color in 0..colors {
+        start.push(sum as usize);
+        for (at, h) in at.iter_mut().zip(&counts) {
+            at[color] = sum;
+            sum += h.get(color).copied().unwrap_or(0);
+        }
     }
-    for c in 0..colors {
-        start[c + 1] += start[c];
-    }
-    let mut at = start.clone();
-    let mut order = vec![0u32; start[colors]];
-    for k in (0..n).filter(solved) {
-        order[at[col[k] as usize]] = k as u32;
-        at[col[k] as usize] += 1;
-    }
-    (order, (0..colors).map(|c| start[c]..start[c + 1]).collect())
+    start.push(sum as usize);
+    let mut order = vec![0u32; sum as usize];
+    let out = Shared::new(&mut order);
+    par::split(counts.len(), one, |r| {
+        for c in r {
+            let mut at = at[c].clone();
+            for k in part(c) {
+                let color = col[k] as usize;
+                // SAFETY: each chunk writes only the places its counts reserved.
+                unsafe { out.write(at[color] as usize, k as u32) };
+                at[color] += 1;
+            }
+        }
+    });
+    drop(out);
+    let ranges = start.windows(2).map(|w| w[0]..w[1]).collect();
+    (order, ranges)
 }
 
 /// The part of `0..n` team `t` takes, sized to its share of the threads.

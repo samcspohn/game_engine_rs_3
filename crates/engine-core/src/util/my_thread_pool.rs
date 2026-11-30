@@ -916,6 +916,12 @@ impl ThreadPool {
         self.shared.num_threads
     }
 
+    /// The calling thread's participant number, which a worker keeps for life. A thread outside the pool is 0.
+    pub fn slot(&self) -> usize {
+        let mine = |c: &TlsCtx| std::ptr::eq(c.pool, &*self.shared);
+        CTX.get().filter(mine).map_or(0, |c| c.participant)
+    }
+
     /// Whether work stealing is enabled for this pool. Fixed at
     /// construction.
     #[inline]

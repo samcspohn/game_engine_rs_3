@@ -22,7 +22,7 @@
 - physics: the `native` 10,000-box pile never sleeps, while rapier's sleeps after about 30 s
 - physics: `avbd` ignores restitution, so nothing bounces
 - physics: `avbd` doesn't pin sticking contact points, the paper's static friction aid
-- physics: only `avbd`'s solve buffers sit on their team's node. Bodies, trees, pairs, coloring and sleep still use main's memory
+- physics: only `avbd`'s solve buffers sit on their team's node. Trees, pairs, coloring and sleep still use main's memory
 
 ## Put off
 

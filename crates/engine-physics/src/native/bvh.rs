@@ -64,10 +64,21 @@ pub(super) struct Bvh {
 
 /// How many nodes a tree over `n` items has, since each split is at the median.
 fn node_count(n: usize) -> usize {
-    if n <= LEAF {
-        1
-    } else {
-        1 + node_count(n / 2) + node_count(n - n / 2)
+    counts(n).0
+}
+
+/// `node_count` of `n` and `n + 1`. Both split into halves of `n / 2` or one more, so one level costs one step.
+fn counts(n: usize) -> (usize, usize) {
+    if n < LEAF {
+        return (1, 1);
+    }
+    let (half, more) = counts(n / 2);
+    let even = 1 + 2 * half;
+    let odd = 1 + half + more;
+    match n % 2 {
+        _ if n == LEAF => (1, odd),
+        0 => (even, odd),
+        _ => (odd, 1 + 2 * more),
     }
 }
 
@@ -83,9 +94,14 @@ impl Bvh {
             first: 0,
             count: 0,
         };
-        self.nodes.clear();
-        if !self.items.is_empty() {
-            self.nodes.resize(node_count(self.items.len()), empty);
+        // Note: the build writes every node, so last step's are kept rather than cleared.
+        let count = if self.items.is_empty() {
+            0
+        } else {
+            node_count(self.items.len())
+        };
+        self.nodes.resize(count, empty);
+        if count > 0 {
             self.build_nodes();
         }
     }
@@ -247,18 +263,25 @@ fn radix_sort(keys: &mut Vec<(u32, u32)>) {
             part(c).iter().for_each(|k| h[digit(k)] += 1);
             h
         });
-        let mut at = vec![[0u32; 256]; chunks];
-        let mut sum = 0;
-        for d in 0..256 {
-            for c in 0..chunks {
-                at[c][d] = sum;
-                sum += counts[c][d];
-            }
-        }
+        // Note: each digit sums down the chunks on its own, and then adds the digits before it.
+        let mut column = vec![0u32; chunks * 256];
+        let col = Shared::new(&mut column);
+        let totals = par::fill(256, one, |d| {
+            (0..chunks).fold(0, |sum, c| {
+                // SAFETY: each digit writes its own column.
+                unsafe { col.write(c * 256 + d, sum) };
+                sum + counts[c][d]
+            })
+        });
+        drop(col);
+        let base: Vec<u32> = totals
+            .iter()
+            .scan(0, |sum, &t| Some(std::mem::replace(sum, *sum + t)))
+            .collect();
         let dst = Shared::new(&mut out);
         par::split(chunks, one, |r| {
             for c in r {
-                let mut at = at[c];
+                let mut at: [u32; 256] = std::array::from_fn(|d| base[d] + column[c * 256 + d]);
                 for k in part(c) {
                     // SAFETY: each chunk writes only the places its counts reserved.
                     unsafe { dst.write(at[digit(k)] as usize, *k) };
@@ -343,6 +366,35 @@ fn cut<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn radix_sort_matches_a_stable_sort() {
+        let _pool = super::super::tests::lock();
+        let mut seed = 7u32;
+        let mut keys: Vec<(u32, u32)> = (0..50_000)
+            .map(|i| {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (seed >> (seed % 24), i)
+            })
+            .collect();
+        let mut want = keys.clone();
+        want.sort_by_key(|k| k.0);
+        radix_sort(&mut keys);
+        assert!(keys == want);
+    }
+
+    #[test]
+    fn node_count_matches_splitting_at_the_median() {
+        fn by_splitting(n: usize) -> usize {
+            match n <= LEAF {
+                true => 1,
+                false => 1 + by_splitting(n / 2) + by_splitting(n - n / 2),
+            }
+        }
+        for n in 1..5000 {
+            assert_eq!(node_count(n), by_splitting(n), "{n} items");
+        }
+    }
 
     #[test]
     fn a_tree_built_in_parts_finds_the_same_items_as_a_scan() {

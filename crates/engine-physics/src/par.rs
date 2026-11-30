@@ -223,6 +223,25 @@ pub(super) fn fill_into<T: Send>(
     unsafe { out.set_len(n) };
 }
 
+/// A map of `len` entries holding `at(k)` at `list[k]`, and `rest` everywhere else.
+/// Note: `list` must hold each index once.
+pub(super) fn invert(
+    len: usize,
+    rest: u32,
+    list: &[u32],
+    at: impl Fn(usize) -> u32 + Sync,
+) -> Vec<u32> {
+    let mut out = fill(len, BODIES, |_| rest);
+    let shared = Shared::new(&mut out);
+    split(list.len(), BODIES, |r| {
+        for k in r {
+            // SAFETY: `list` holds each index once.
+            unsafe { shared.write(list[k] as usize, at(k)) };
+        }
+    });
+    out
+}
+
 /// One buffer per team, each bound to its team's NUMA node before anything touches it.
 /// Note: kept from step to step, so a part is bound only when it grows.
 pub(super) struct Placed<T> {

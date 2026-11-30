@@ -103,9 +103,16 @@ fn main() {
         let mut steps = Vec::with_capacity(args.steps as usize);
         let mut moved = Duration::ZERO;
         let (mut sink, mut poses) = (0.0, Vec::new());
-        for _ in 0..args.steps {
+        let dt: f32 = std::env::var("DT").map_or(STEP, |v| 1.0 / v.parse::<f32>().unwrap());
+        let mut window = Duration::ZERO;
+        for k in 0..args.steps {
+            if k % 100 == 0 && k > 0 {
+                eprintln!("AWAKE step {k} t={:.1}s awake={} step={:.1}ms", k as f32 * dt, poses.len(), ms(window) / 100.0);
+                window = Duration::ZERO;
+            }
             let t = Instant::now();
-            b.step(STEP);
+            b.step(dt);
+            window += t.elapsed();
             steps.push(t.elapsed());
             let t = Instant::now();
             b.moved(&mut poses);
