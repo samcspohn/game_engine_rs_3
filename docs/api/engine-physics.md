@@ -84,6 +84,7 @@ impl PhysicsBackend for Rapier
 ```rust
 pub const STEP: f32 = 1.0 / 30.0;
 pub struct Physics
+impl Drop for Finished
 impl Physics
   pub fn new(backend: backend::Backend) -> Self
   pub fn backend_name(&self) -> &'static str

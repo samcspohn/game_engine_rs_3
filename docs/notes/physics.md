@@ -13,8 +13,9 @@ another solver) are built today.
   body, the same rule Unity uses. That rule exists because the value model
   has no enums yet. A body kind would otherwise be an enum field.
 - **`Physics`**, a `System` on each simulating world that has a body. It owns
-  one `Box<dyn PhysicsBackend>` and steps it after every component's
-  `update` ([frame-loop](frame-loop.md#adding-a-step)).
+  one `Box<dyn PhysicsBackend>` and steps it in a background task, started
+  after every component's `update`
+  ([frame-loop](frame-loop.md#adding-a-step)).
 - **The backend list** in `backend.rs`. Built-in engines come first, then any
   a crate adds with `physics::register(name, make)`. `ENGINE_PHYSICS=<name>`
   picks one for every world made after it is read. An unknown name panics
@@ -36,7 +37,8 @@ from its active islands, so sleeping bodies cost nothing to write back.
 
 Every physics component's `init` and `deinit` queues one `sync(entity)` to
 the frame boundary. `sync` rebuilds that entity's body from whatever
-components it has *then*, or removes it if it has none. Attach, detach,
+components it has *then*, or removes it if it has none. The change waits
+for the next physics job, which makes it before it steps. Attach, detach,
 destroy, duplicate and a slot reused in the same boundary all take that one
 path, and it is idempotent, so a box spawned with two components is built
 twice and comes out the same.
@@ -51,13 +53,25 @@ the shape sizes. They come back as a local pose when the entity has a parent.
 
 ## Time
 
-The backend steps at a fixed `STEP` of 1/60 s, as many times as the frame's
-`dt` covers, and at most 4 per frame. A frame slower than that loses
-simulated time rather than spiralling. While one step takes longer than the
-1/60 s it covers, catching up can never succeed, so the world takes one step
-per frame and runs in slow motion. Before that, an 80,000-body pile ran all 4
-steps every frame, at 3 fps on rapier and 7 fps on `avbd`. Nothing
-interpolates between steps yet.
+The backend steps at a fixed `STEP` of 1/30 s, in a background task on the
+engine's pool, so a frame never waits for it. Each frame adds its `dt` to
+the time owed, up to 4 steps. Once the last job is done, the frame writes
+back that job's newest step. It then starts a job that makes the body
+changes queued since and takes the steps owed. While a job runs, frames go
+on and the time owed adds up.
+
+While one step takes longer than the time it covers, catching up can never
+succeed, so each job takes one step and the world runs in slow motion. The
+frame rate no longer drops with it. Before the background job, an
+80,000-body pile ran all 4 steps every frame, at 3 fps on rapier and 7 fps
+on `avbd`.
+
+Poses are the newest finished step's, with no interpolation, so motion
+moves in steps when the frame rate is above the physics rate. A body
+removed while a job runs has its pose in that job's results dropped,
+because its slot may already hold another entity. The job shares the pool
+with the frame, so the workers each `avbd` team gets depend on what the
+frame is using at the time.
 
 ## Comparing backends
 

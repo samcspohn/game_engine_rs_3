@@ -14,13 +14,14 @@
 - physics: a fixed body doesn't follow its transform when moved during play
 - physics: editing a collider during play doesn't rebuild its body
 - physics: a collider on a child entity isn't merged into its parent's body
-- physics: no interpolation between fixed steps
+- physics: no interpolation between fixed steps, so motion moves in steps above the physics rate
+- physics: the background job shares the pool with the frame, so `avbd`'s teams don't get fixed workers
 - physics: `rapier-parallel` runs on a rayon pool of its own, not the engine's
 - physics: `native` colors contacts on one thread
 - physics: a `native` constraint always holds 4 points, so the solver is memory-bound past 32 threads
 - physics: rapier's `moved` gathers poses on one thread, 2.8 ms at 80,000 bodies
 - physics: per-object sleep, so a jostle wakes only the sleepers the motion reaches, see the physics note
-- physics: `native` creeps on a still base, so an 8-box stack on a sleeping bottom leans 2.1 cm (its test allows 3 cm), likely the slide that kept its piles from ever resting
+- physics: `native` creeps on a still base, so an 8-box stack on a sleeping bottom leans 2.1 cm at a 1/60 s step and 5.9 cm at 1/30, failing its test, likely the slide that kept its piles from ever resting
 - physics: `avbd` ignores restitution, so nothing bounces
 - physics: `avbd` doesn't pin sticking contact points, the paper's static friction aid
 - physics: only `avbd`'s solve buffers sit on their team's node. Trees, pairs, coloring and sleep still use main's memory

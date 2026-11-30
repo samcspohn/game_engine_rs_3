@@ -1,9 +1,13 @@
-//! The per-world [`System`] that steps a backend and writes poses back.
+//! The per-world [`System`] that steps a backend in a background task and writes poses back.
+//! See docs/notes/physics.md#time.
 
 use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use engine_core::transform::TransformHierarchy;
+use engine_core::util::parallel::global;
 use engine_core::{Entity, System, World};
 use glam::{Quat, Vec3};
 
@@ -18,13 +22,42 @@ const TRACE_EVERY: Duration = Duration::from_secs(2);
 
 pub struct Physics {
     name: &'static str,
-    backend: Box<dyn PhysicsBackend>,
+    /// Locked by the running job for as long as it steps.
+    job: Arc<Mutex<Job>>,
+    running: Arc<AtomicBool>,
+    /// Body changes since the running job started, applied by the next one before it steps.
+    changes: Vec<Change>,
+    /// Keys removed since the running job started, whose poses in its results belong to no body now.
+    gone: BTreeSet<u32>,
     kinematic: BTreeSet<u32>,
     pending: f32,
-    /// Note: while a step costs more than the time it covers, catching up only makes the next frame later.
+    /// Note: while a step costs more than the time it covers, catching up only makes the sim slower.
     slow: bool,
-    poses: Vec<(u32, Vec3, Quat)>,
     trace: Option<Trace>,
+}
+
+struct Job {
+    backend: Box<dyn PhysicsBackend>,
+    poses: Vec<(u32, Vec3, Quat)>,
+    /// Whether `poses` holds a step not written back yet.
+    fresh: bool,
+    steps: u32,
+    took: Duration,
+}
+
+enum Change {
+    Insert(u32, BodyDesc),
+    Remove(u32),
+    Kinematic(u32, Vec3, Quat),
+}
+
+/// Clears `running` even when the job panics, so the next frame finds the poisoned lock and panics too.
+struct Finished(Arc<AtomicBool>);
+
+impl Drop for Finished {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
 }
 
 #[derive(Default)]
@@ -39,19 +72,64 @@ struct Trace {
 impl Physics {
     pub fn new(backend: backend::Backend) -> Self {
         let trace = std::env::var_os("ENGINE_PHYSICS_TRACE").map(|_| Trace::default());
+        let job = Job {
+            backend: (backend.make)(),
+            poses: Vec::new(),
+            fresh: false,
+            steps: 0,
+            took: Duration::ZERO,
+        };
         Self {
             name: backend.name,
-            backend: (backend.make)(),
+            job: Arc::new(Mutex::new(job)),
+            running: Arc::new(AtomicBool::new(false)),
+            changes: Vec::new(),
+            gone: BTreeSet::new(),
             kinematic: BTreeSet::new(),
             pending: 0.0,
             slow: false,
-            poses: Vec::new(),
             trace,
         }
     }
 
     pub fn backend_name(&self) -> &'static str {
         self.name
+    }
+
+    /// Runs `steps` steps in the background, after this frame's body changes.
+    fn spawn(&mut self, steps: u32) {
+        let changes = std::mem::take(&mut self.changes);
+        let (job, running) = (self.job.clone(), self.running.clone());
+        self.gone.clear();
+        self.running.store(true, Ordering::Release);
+        global::spawn_background(move || {
+            let _finished = Finished(running);
+            let mut job = job.lock().unwrap();
+            let job = &mut *job;
+            for change in changes {
+                match change {
+                    Change::Insert(key, body) => job.backend.insert(key, &body),
+                    Change::Remove(key) => job.backend.remove(key),
+                    Change::Kinematic(key, p, q) => job.backend.set_kinematic_pose(key, p, q),
+                }
+            }
+            let start = Instant::now();
+            for _ in 0..steps {
+                job.backend.step(STEP);
+            }
+            (job.steps, job.took) = (steps, start.elapsed());
+            if steps > 0 {
+                job.backend.moved(&mut job.poses);
+                job.fresh = true;
+            }
+        });
+    }
+
+    #[cfg(test)]
+    fn wait(&self) {
+        while self.running.load(Ordering::Acquire) {
+            std::thread::yield_now();
+        }
     }
 }
 
@@ -74,9 +152,12 @@ pub(crate) fn sync(world: &mut World, e: Entity) {
             if body.kind == BodyKind::Kinematic {
                 physics.kinematic.insert(e.id);
             }
-            physics.backend.insert(e.id, &body);
+            physics.changes.push(Change::Insert(e.id, body));
         }
-        None => physics.backend.remove(e.id),
+        None => {
+            physics.changes.push(Change::Remove(e.id));
+            physics.gone.insert(e.id);
+        }
     }
 }
 
@@ -172,44 +253,56 @@ const WRITES: par::Work = par::Work {
 };
 
 impl System for Physics {
+    /// Writes back the newest finished step, then starts the next job once the last one is done.
     fn step(&mut self, world: &World, dt: f32) {
         let most = if self.slow { 1.0 } else { MAX_STEPS };
         self.pending = (self.pending + dt).min(STEP * most);
-        if self.pending < STEP {
+        if self.running.load(Ordering::Acquire) {
             return;
         }
         let h = world.hierarchy();
+        let job = self.job.clone();
+        let mut job = job.lock().unwrap();
+        if std::mem::take(&mut job.fresh) {
+            let start = Instant::now();
+            let gone = &self.gone;
+            job.poses.retain(|(k, _, _)| !gone.contains(k));
+            write_back(h, &job.poses);
+            self.slow = job.took > Duration::from_secs_f32(STEP * job.steps as f32);
+            if let Some(trace) = &mut self.trace {
+                trace.record(
+                    self.name,
+                    job.backend.len(),
+                    job.steps,
+                    job.took,
+                    start.elapsed(),
+                );
+            }
+        }
+        drop(job);
+        let steps = (self.pending / STEP) as u32;
+        if steps == 0 && self.changes.is_empty() {
+            return;
+        }
+        self.pending -= steps as f32 * STEP;
         for &k in &self.kinematic {
             if let Some(t) = h.get_transform(k) {
                 let g = t.lock();
                 let pose = (g.get_global_position(), g.get_global_rotation());
-                self.backend.set_kinematic_pose(k, pose.0, pose.1);
+                self.changes.push(Change::Kinematic(k, pose.0, pose.1));
             }
         }
-        let start = Instant::now();
-        let mut steps = 0;
-        while self.pending >= STEP {
-            self.backend.step(STEP);
-            self.pending -= STEP;
-            steps += 1;
-        }
-        let stepped = Instant::now();
-        self.slow = stepped - start > Duration::from_secs_f32(STEP * steps as f32);
-        self.backend.moved(&mut self.poses);
-        write_back(h, &self.poses);
-        if let Some(trace) = &mut self.trace {
-            trace.record(self.name, self.backend.len(), steps, start, stepped);
-        }
+        self.spawn(steps);
     }
 }
 
 impl Trace {
-    fn record(&mut self, name: &str, bodies: usize, steps: u32, start: Instant, stepped: Instant) {
+    fn record(&mut self, name: &str, bodies: usize, steps: u32, took: Duration, write: Duration) {
         self.steps += steps;
         self.frames += 1;
-        self.step += stepped - start;
-        self.write += stepped.elapsed();
-        let since = *self.since.get_or_insert(start);
+        self.step += took;
+        self.write += write;
+        let since = *self.since.get_or_insert_with(Instant::now);
         if since.elapsed() < TRACE_EVERY {
             return;
         }
@@ -234,9 +327,13 @@ mod tests {
 
     use super::*;
 
+    /// Waits for the frame's physics job, so each frame steps the same as one without a background.
     fn frame(w: &WorldHandle) {
         unsafe { worlds::apply_pending(std::slice::from_ref(w)) };
         worlds::sweep_all(std::slice::from_ref(w), STEP);
+        if let Some(p) = unsafe { w.get_mut() }.system_mut::<Physics>() {
+            p.wait();
+        }
     }
 
     #[test]
@@ -272,6 +369,6 @@ mod tests {
         w.destroy(e);
         frame(&w);
         let physics = unsafe { w.get_mut() }.system_mut::<Physics>().unwrap();
-        assert_eq!(physics.backend.len(), 1);
+        assert_eq!(physics.job.lock().unwrap().backend.len(), 1);
     }
 }
