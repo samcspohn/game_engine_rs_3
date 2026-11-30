@@ -82,7 +82,7 @@ impl PhysicsBackend for Rapier
 ### crates/engine-physics/src/system.rs
 
 ```rust
-pub const STEP: f32 = 1.0 / 60.0;
+pub const STEP: f32 = 1.0 / 30.0;
 pub struct Physics
 impl Physics
   pub fn new(backend: backend::Backend) -> Self

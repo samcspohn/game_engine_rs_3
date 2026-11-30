@@ -147,11 +147,13 @@ moved to 3D.
   the start of each tree leaf's run. A lookup scans the runs of the pair's
   two leaves, which are short and still in cache. Islands that just woke go
   in a small hash map instead.
-- **Sleep.** Islands are rebuilt every step by joining awake bodies that
-  touch. An island whose bodies have all been under 0.05 m/s for 0.5 s goes
-  to sleep and keeps its impulses for when it wakes. A body touching a
-  sleeper wakes its island. Removing a body or adding a fixed one wakes the
-  sleepers around it.
+- **Sleep.** A body has rested once it has stayed under 0.05 m/s, and
+  within 2.5 cm of where it stopped, for 0.5 s. A rested body whose awake
+  neighbours have all rested goes to sleep, in an island with the sleepers
+  it touches, and the island keeps its impulses for when it wakes. A
+  sleeper wakes its island when a body touching it goes past that speed or
+  that drift. Removing a body or adding a fixed or kinematic one wakes the
+  sleepers around it. See [Sleeping part of a pile](#sleeping-part-of-a-pile).
 
 ### Threads
 
@@ -346,9 +348,8 @@ shared across the two sockets made it scale badly. Run it under `numactl
 --cpunodebind=0 --membind=0` to compare. Its `settled` column is the mean of
 the last quarter of the steps, once the pile has landed and contacts peak.
 
-Rapier's pile falls asleep after about 30 s in the game. The native pile
-doesn't. By step 800, about 300 of its boxes are still sliding and tumbling
-at the edges of one connected pile, and that keeps the whole island awake.
+Rapier's pile falls asleep after about 30 s in the game. The native piles
+now sleep in part, see [Sleeping part of a pile](#sleeping-part-of-a-pile).
 
 ### One solver per socket
 
@@ -430,6 +431,67 @@ found.
   because one search call always covers whole leaves.
 - **Cost.** Pairs went from 37 to 30 ms and `avbd`'s force writeback from
   9.5 to 8 ms. Sleep and constraint setup each took about 0.4 ms more.
+
+### Sleeping part of a pile
+
+An island used to sleep only once every body in it had rested at the same
+time. About 2% of `avbd`'s boxes never stop, about 17 per 1,000-box pile,
+so no pile ever slept. At 38 s, 84.6k of 100k boxes in 100 piles were
+awake, and 79k of those had rested.
+
+The moving boxes aren't shaking in place, because a rest test by distance
+moved changed nothing. Extra damping on slow bodies, 12 iterations and 24
+iterations didn't change it either. The solve itself moves them. Their
+contact points miss the warm start 6% of the time per step, against 0.1%
+for still boxes. And 18% of them sit over 2 cm deep in a neighbour,
+against 0.7% of still boxes. One box sat 9 cm deep and bounced at the
+speed `ALPHA` pushes out 9 cm, 4.5 mm a step.
+
+So now only rested bodies sleep, and only those whose awake neighbours
+have rested too. Those neighbours stay awake as a buffer, so a box that
+doesn't stop never touches a sleeper. A sleeper wakes when a body touching
+it moves, by speed or by drift. The drift catches a support sliding out
+too slowly to pass the speed.
+
+| 100 piles, 100k boxes | awake at 35 s | step |
+|---|---|---|
+| Whole islands | 84.6k | 26.4 ms |
+| Part of a pile | 6.0k | 8.0 ms |
+| With two resting trees | 4.2k | 6.3 ms |
+
+| 1,024 piles, 1M boxes, two sockets | awake at 35 s | step |
+|---|---|---|
+| Whole islands | 841k | 194 ms |
+| Part of a pile | 58k | 49 ms |
+| With two resting trees | 53k | 31 ms |
+
+The step didn't fall as far as the awake count. Something falls asleep or
+wakes on every step, and each time the tree of resting bodies was rebuilt over
+every body, 1.8 ms of the 8 ms step at 100k. So bodies that fall asleep now go
+in a small second tree, and only that one is rebuilt. A woken body keeps its
+leaves, and a query skips them by checking which tree the body sits in. Both
+trees are rebuilt as one once the small tree passes an eighth of the big one,
+or woken leaves pass half of it. A removed body or a new fixed one also
+rebuilds both, because a removal moves another body's index. The settled 1M
+step went from 49 to 31 ms. Pairs come out of the two trees in a different
+order, so the runs play out differently, and part of that is fewer boxes
+awake.
+
+`native` creeps on a base that went to sleep early. The bottom of an
+8-box stack sleeps while the top is still settling under the sleep speed,
+and the top then leans 2.1 cm instead of 0.9 cm. `avbd`'s stack stays
+straight. Giving a contact with a sleeper the softness of one with an awake
+body didn't change it. The slide is worth finding, because it is likely
+what kept `native`'s piles from ever resting. Their edge boxes kept sliding
+on the still ground the same way.
+
+Per-object sleep is the step after this. Each body would sleep on its own,
+and a moving body would wake only the sleepers it touches. A woken body
+would wake its own neighbours only if it moves too, so a hit wakes only as
+far as the motion spreads, one contact per step. Contacts between two
+sleepers would keep their impulses in one map by key. Islands here wake
+whole, so one jostle near a sleeping pile wakes the pile for at least
+0.5 s.
 
 ## The avbd backend
 

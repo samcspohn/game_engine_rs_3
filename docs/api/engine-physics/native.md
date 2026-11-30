@@ -58,6 +58,7 @@ impl Warm
 impl Hasher for Fx
 impl WarmCache
 impl Default for Solver
+impl Resting
 impl Native
 impl PhysicsBackend for Native
 ```

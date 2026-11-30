@@ -19,7 +19,8 @@
 - physics: `native` colors contacts on one thread
 - physics: a `native` constraint always holds 4 points, so the solver is memory-bound past 32 threads
 - physics: rapier's `moved` gathers poses on one thread, 2.8 ms at 80,000 bodies
-- physics: the `native` 10,000-box pile never sleeps, while rapier's sleeps after about 30 s
+- physics: per-object sleep, so a jostle wakes only the sleepers the motion reaches, see the physics note
+- physics: `native` creeps on a still base, so an 8-box stack on a sleeping bottom leans 2.1 cm (its test allows 3 cm), likely the slide that kept its piles from ever resting
 - physics: `avbd` ignores restitution, so nothing bounces
 - physics: `avbd` doesn't pin sticking contact points, the paper's static friction aid
 - physics: only `avbd`'s solve buffers sit on their team's node. Trees, pairs, coloring and sleep still use main's memory

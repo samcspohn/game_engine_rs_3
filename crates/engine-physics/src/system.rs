@@ -11,7 +11,7 @@ use crate::backend::{self, BodyDesc, BodyKind, PhysicsBackend, ShapeDesc};
 use crate::components::{BoxCollider, CapsuleCollider, Collider, RigidBody, SphereCollider};
 use crate::par;
 
-pub const STEP: f32 = 1.0 / 60.0;
+pub const STEP: f32 = 1.0 / 30.0;
 /// Note: time past this many steps is dropped, so a slow frame can't make physics fall further behind.
 const MAX_STEPS: f32 = 4.0;
 const TRACE_EVERY: Duration = Duration::from_secs(2);
