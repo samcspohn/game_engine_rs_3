@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use glam::{Mat3, Quat, Vec3};
 
 use super::contacts::Contacts;
-use super::{Body, Contact, SLOP};
+use super::{Body, Contact, Laps, SLOP};
 use crate::backend::BodyKind;
 use crate::par::{self, Placed, Shared};
 
@@ -26,6 +26,9 @@ const BETA: f32 = 1.0e4;
 const K_MIN: f32 = 1.0;
 const K_MAX: f32 = 1.0e10;
 const MAX_ROTATION: f32 = 0.25 * PI;
+/// The farthest a force carried over from last step can push two bodies apart.
+/// Note: uncapped, a force left from an impact burst a resting stack and drove boxes through the floor.
+const CARRY_GAP: f32 = 2.0 * SLOP;
 
 /// Motion since the step began, with the turn as a rotation vector.
 #[derive(Clone, Copy, Default)]
@@ -158,6 +161,7 @@ pub(super) fn solve(
     contacts: &mut Contacts,
     gravity: Vec3,
     dt: f32,
+    laps: &mut Laps,
 ) {
     // Index 0 stands in for every body that doesn't move this step.
     let slot = par::invert(bodies.len(), 0, awake, |k| k as u32 + 1);
@@ -262,6 +266,7 @@ pub(super) fn solve(
         prepare(c, i, a, b, at)
     });
     adjacency(edge_parts, offsets, constraints, &cut, &solved);
+    laps.lap("avbd prepare");
     let (edge_parts, offsets) = (&*edge_parts, &*offsets);
     let edges = |k: usize| {
         let (t, j) = cut.at(k);
@@ -300,6 +305,7 @@ pub(super) fn solve(
             })
             .collect(),
     };
+    laps.lap("avbd color");
     let inv_h2 = 1.0 / (dt * dt);
     let iterations: u32 = std::env::var("ITERS").map_or(ITERATIONS, |v| v.parse().unwrap());
     for _ in 0..iterations {
@@ -361,6 +367,7 @@ pub(super) fn solve(
         });
     }
 
+    laps.lap("avbd iterate");
     drop(picks);
     let out = contacts.shared();
     par::on_teams(|t| {
@@ -389,6 +396,7 @@ pub(super) fn solve(
             b.rotation = (Quat::from_scaled_axis(d.r) * b.rotation).normalize();
         }
     });
+    laps.lap("avbd finish");
 }
 
 fn prepare(c: &Contact, contact: u32, a: u32, b: u32, (pa, pb): (Vec3, Vec3)) -> Constraint {
@@ -400,16 +408,17 @@ fn prepare(c: &Contact, contact: u32, a: u32, b: u32, (pa, pb): (Vec3, Vec3)) ->
         // Note: only an overlap is eased out, so a gap still closes in one step.
         let c0 = if gap < 0.0 { gap * (1.0 - ALPHA) } else { gap };
         let [kn, kt] = src.penalty.map(|k| (GAMMA * k).clamp(K_MIN, K_MAX));
-        let lambda = Vec3::new(
+        let mut lambda = Vec3::new(
             src.normal_impulse,
             src.tangent_impulse.dot(t1),
             src.tangent_impulse.dot(t2),
-        );
+        ) * (ALPHA * GAMMA);
+        lambda.x = lambda.x.max(-kn * CARRY_GAP);
         *p = Point {
             ra: src.position - pa,
             rb: src.position - pb,
             c0: Vec3::new(c0, 0.0, 0.0),
-            lambda: lambda * (ALPHA * GAMMA),
+            lambda,
             k: Vec3::new(kn, kt, kt),
         };
     }

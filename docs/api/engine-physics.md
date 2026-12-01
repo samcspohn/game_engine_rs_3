@@ -17,6 +17,7 @@ pub struct ShapeDesc
 pub struct BodyDesc
   pub kind: BodyKind, pub position: Vec3, pub rotation: Quat, pub linear_damping: f32, pub angular_damping: f32, pub shapes: Vec<ShapeDesc>
 pub trait PhysicsBackend: Send
+  Vec::new()
 pub struct Backend
   pub name: &'static str, pub make: fn() -> Box<dyn PhysicsBackend>
 pub fn register(name: &'static str, make: fn() -> Box<dyn PhysicsBackend>)

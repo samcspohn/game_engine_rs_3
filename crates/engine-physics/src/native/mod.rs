@@ -14,6 +14,7 @@ mod solver;
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::time::{Duration, Instant};
 
 use glam::{Quat, Vec3};
 
@@ -315,6 +316,30 @@ struct Native {
     /// Set when a removal moved a body, so `order` no longer holds the right indices.
     order_dirty: bool,
     solver: Solver,
+    laps: Laps,
+}
+
+/// Time spent in each phase of a step, added up over steps.
+#[derive(Default)]
+pub(super) struct Laps {
+    at: Option<Instant>,
+    times: Vec<(&'static str, Duration)>,
+}
+
+impl Laps {
+    fn start(&mut self) {
+        self.at = Some(Instant::now());
+    }
+
+    /// Adds the time since the last lap to phase `name`.
+    pub(super) fn lap(&mut self, name: &'static str) {
+        let now = Instant::now();
+        let took = now - self.at.replace(now).unwrap_or(now);
+        match self.times.iter_mut().find(|t| t.0 == name) {
+            Some(t) => t.1 += took,
+            None => self.times.push((name, took)),
+        }
+    }
 }
 
 /// A tree item is a body index and which of its shapes.
@@ -847,15 +872,22 @@ impl PhysicsBackend for Native {
     }
 
     fn step(&mut self, dt: f32) {
+        self.laps.start();
         self.wake_disturbed();
-
+        self.laps.lap("wake");
         let (awake, targets) = self.awake_list(dt);
+        self.laps.lap("awake list");
         let (mut contacts, wake) = self.find_contacts(&awake, dt);
+        self.laps.lap("contacts");
         let awake = self.tree_order(&awake);
+        self.laps.lap("tree order");
         let (bodies, g) = (&mut self.bodies, crate::GRAVITY);
         match &mut self.solver {
-            Solver::Soft(s) => solver::solve(s, bodies, &awake, &mut contacts, g, dt),
-            Solver::Avbd(s) => avbd::solve(s, bodies, &awake, &mut contacts, g, dt),
+            Solver::Soft(s) => {
+                solver::solve(s, bodies, &awake, &mut contacts, g, dt);
+                self.laps.lap("solve");
+            }
+            Solver::Avbd(s) => avbd::solve(s, bodies, &awake, &mut contacts, g, dt, &mut self.laps),
         }
 
         for (i, p, q) in targets {
@@ -869,6 +901,7 @@ impl PhysicsBackend for Native {
                 .map(|b| b.key)
                 .collect()
         });
+        self.laps.lap("moved");
         let slept = self.sleep(&awake, &contacts, dt);
         let asleep = par::collect(contacts.len(), par::BODIES, |r| {
             r.filter(|&k| slept[k] != NONE).collect::<Vec<_>>()
@@ -878,11 +911,13 @@ impl PhysicsBackend for Native {
             let c = contacts.get(k);
             island.warm.push((c.key, Warm::of(c)));
         }
+        self.laps.lap("sleep");
         self.contacts = self.warm.rebuild(contacts, 4 * self.bodies.len());
         self.order = awake;
         for i in wake {
             self.wake(i);
         }
+        self.laps.lap("warm cache");
     }
 
     fn moved(&self, out: &mut Vec<(u32, Vec3, Quat)>) {
@@ -897,6 +932,10 @@ impl PhysicsBackend for Native {
 
     fn len(&self) -> usize {
         self.bodies.len()
+    }
+
+    fn phases(&mut self) -> Vec<(&'static str, Duration)> {
+        std::mem::take(&mut self.laps.times)
     }
 }
 

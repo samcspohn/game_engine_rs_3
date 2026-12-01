@@ -66,6 +66,14 @@ fn build(b: &mut dyn PhysicsBackend, n: u32, piles: u32) {
     }
 }
 
+/// Prints each phase's mean time over the last `steps` steps.
+fn print_phases(phases: Vec<(&'static str, Duration)>, steps: u32) {
+    let each = phases
+        .iter()
+        .map(|&(p, d)| format!("{p} {:.2}", ms(d) / steps as f64));
+    eprintln!("PHASES ms/step: {}", each.collect::<Vec<_>>().join(" | "));
+}
+
 fn ms(d: Duration) -> f64 {
     d.as_secs_f64() * 1e3
 }
@@ -107,7 +115,13 @@ fn main() {
         let mut window = Duration::ZERO;
         for k in 0..args.steps {
             if k % 100 == 0 && k > 0 {
-                eprintln!("AWAKE step {k} t={:.1}s awake={} step={:.1}ms", k as f32 * dt, poses.len(), ms(window) / 100.0);
+                eprintln!(
+                    "AWAKE step {k} t={:.1}s awake={} step={:.1}ms",
+                    k as f32 * dt,
+                    poses.len(),
+                    ms(window) / 100.0
+                );
+                print_phases(b.phases(), 100);
                 window = Duration::ZERO;
             }
             let t = Instant::now();
@@ -120,6 +134,10 @@ fn main() {
             moved += t.elapsed();
         }
         std::hint::black_box(sink);
+        print_phases(
+            b.phases(),
+            args.steps - args.steps.saturating_sub(1) / 100 * 100,
+        );
         let mean = steps.iter().sum::<Duration>() / args.steps;
         // Note: the last quarter, once the pile has landed and contacts peak.
         let last = &steps[steps.len() * 3 / 4..];

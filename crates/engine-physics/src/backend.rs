@@ -4,6 +4,8 @@
 //! engine comparisons. See
 //! docs/notes/physics.md.
 
+use std::time::Duration;
+
 use glam::{Quat, Vec3};
 use parking_lot::Mutex;
 
@@ -62,6 +64,11 @@ pub trait PhysicsBackend: Send {
     /// Fills `out` with the key and pose of each dynamic body the last step may have moved.
     fn moved(&self, out: &mut Vec<(u32, Vec3, Quat)>);
     fn len(&self) -> usize;
+    /// Each phase's time over the steps since the last call, in step order.
+    /// Note: a backend that doesn't time its phases returns none.
+    fn phases(&mut self) -> Vec<(&'static str, Duration)> {
+        Vec::new()
+    }
 }
 
 #[derive(Clone, Copy)]

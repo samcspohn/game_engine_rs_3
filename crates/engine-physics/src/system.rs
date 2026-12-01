@@ -58,6 +58,7 @@ struct Job {
     fresh: bool,
     steps: u32,
     took: Duration,
+    phases: Vec<(&'static str, Duration)>,
 }
 
 enum Change {
@@ -82,6 +83,17 @@ struct Trace {
     frames: u32,
     step: Duration,
     write: Duration,
+    phases: Vec<(&'static str, Duration)>,
+}
+
+/// Adds each of `from`'s phase times to the same phase in `into`.
+fn add_phases(into: &mut Vec<(&'static str, Duration)>, from: Vec<(&'static str, Duration)>) {
+    for (name, took) in from {
+        match into.iter_mut().find(|p| p.0 == name) {
+            Some(p) => p.1 += took,
+            None => into.push((name, took)),
+        }
+    }
 }
 
 impl Physics {
@@ -99,6 +111,7 @@ impl Physics {
             fresh: false,
             steps: 0,
             took: Duration::ZERO,
+            phases: Vec::new(),
         };
         Self {
             name: backend.name,
@@ -208,6 +221,7 @@ impl Physics {
                     job.backend.step(STEP);
                 }
                 (job.steps, job.took) = (steps, start.elapsed());
+                add_phases(&mut job.phases, job.backend.phases());
                 if steps > 0 {
                     job.backend.moved(&mut job.poses);
                     job.fresh = true;
@@ -363,11 +377,13 @@ impl System for Physics {
         let taken = fresh.map(|j| {
             j.fresh = false;
             self.take(h, j);
-            (j.backend.len(), j.steps, j.took)
+            let phases = std::mem::take(&mut j.phases);
+            (j.backend.len(), j.steps, j.took, phases)
         });
         drop(job);
         self.blend(h, dt);
-        if let (Some(trace), Some((bodies, steps, took))) = (&mut self.trace, taken) {
+        if let (Some(trace), Some((bodies, steps, took, phases))) = (&mut self.trace, taken) {
+            add_phases(&mut trace.phases, phases);
             trace.record(self.name, bodies, steps, took, start.elapsed());
         }
         let steps = (self.pending >= STEP) as u32;
@@ -402,6 +418,11 @@ impl Trace {
         println!(
             "physics[{name}] {bodies} bodies: step {step:.3} ms x {steps:.2}/frame, write-back {write:.3} ms/frame"
         );
+        if !self.phases.is_empty() {
+            let each = self.phases.iter();
+            let each = each.map(|&(p, d)| format!("{p} {:.2}", per(d, self.steps)));
+            println!("  per step, ms: {}", each.collect::<Vec<_>>().join(" | "));
+        }
         *self = Trace::default();
     }
 }

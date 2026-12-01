@@ -114,10 +114,27 @@ time.
   is identical for every engine.
 - `ENGINE_PHYSICS_TRACE=1` prints the step time, steps per frame and
   write-back time per world every 2 s in a running game.
+- Both print each phase's time per step, the bench every 100 steps and the
+  trace every 2 s. `native` and `avbd` time their phases, and rapier reports
+  none.
 - `cargo run -r -p test-game -- --physics 1000` is the same scene on screen.
 - `--piles N` on either splits the boxes into N separate piles on a square
   grid, two pile widths apart so they land as separate islands.
   `--bodies 1000000 --piles 1024` is the million-body bench.
+
+The million-body bench's first 100 steps, with nearly every box awake, on the
+default pool at a 1/24 step, in ms per step:
+
+| Phase | `avbd` | `native` |
+|---|---|---|
+| contacts | 45.7 | 44.2 |
+| solve | 174.5 (prepare 36.7, color 14.4, iterate 113.2, finish 10.2) | 314.9 |
+| sleep | 8.0 | 9.8 |
+| moved, awake list, tree order, warm cache | 8.4 | 7.8 |
+| step | 236.6 | 376.7 |
+
+As piles settle, sleep grows to about 28 ms and the warm cache to 10 ms, from
+rebuilding the trees of resting bodies.
 
 `rapier-parallel` is on by default. `ENGINE_PHYSICS_THREADS=N` sizes rapier's
 thread pool, and it defaults to 32. It also caps how many engine pool
@@ -583,6 +600,21 @@ The paper's settings, with two changes found on a 20-box stack and a
 
 A carried-over force is still scaled by αγ as the paper says. Scaling it by
 γ alone toppled the stack.
+
+A carried-over force is also capped at k × 1 cm, so it can push two bodies at
+most 1 cm apart before it fades. Without the cap, the force a contact took
+from an impact came back whole the next step. A resting contact's k is low, so
+that force went on pushing well after the bodies parted, and a stack burst
+apart. The boxes below were driven up to 1.1 m into the floor in one step, and
+some went out its bottom. At a 1/24 step, 129 of 100,000 boxes in 100 piles
+fell through. More iterations made it worse, at 219, and a 1/60 step had none.
+With the cap none fell through, and the settled step went from 21.9 to 23.7
+ms. A 5 mm cap let 1 through and cost more. Other fixes failed:
+- β ×10 or ×100 blew up.
+- K_MIN of 10³ let 22 through and doubled the settled step.
+- Raising k to hold the force within the gap broke the single-precision Newton
+  step.
+- Carrying no force stopped the piles settling.
 
 On that stack `native` topples, and its top box lands 14.5 m away. `avbd`
 stands, sinking about 7 mm per contact. Settled pile times in the bench, on
