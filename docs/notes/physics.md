@@ -127,7 +127,7 @@ default pool at a 1/24 step, in ms per step:
 
 | Phase | `avbd` | `native` |
 |---|---|---|
-| contacts | 34 (awake tree 5.9, resting trees 6.1, pair search 19.7, sleepers hit 1.8) | 44.2 |
+| contacts | 34 (awake tree 5.9, resting trees 6.1, pair search 17.9, sleepers hit 1.8) | 44.2 |
 | solve | 152 (prepare 38, color 14, bodies 74, team edge 5.3, dual 3.9, finish 10.2) | 314.9 |
 | sleep | 8.2 | 9.8 |
 | moved, awake list, tree order, warm cache | 7.4 | 7.8 |
@@ -502,7 +502,7 @@ A tree's build at 1M boxes took 14 ms with its leaf boxes, and now takes
 
 ### The pair search
 
-At 1M boxes the search went from 24.7 to 19.7 ms a step and finds the same
+At 1M boxes the search went from 24.7 to 17.9 ms a step and finds the same
 2.67M contacts.
 
 - **One walk per 4 leaves.** Both trees are walked once for each 4
@@ -523,10 +523,20 @@ At 1M boxes the search went from 24.7 to 19.7 ms a step and finds the same
     so that axis wasn't skipped, and its separation was noise. Stacked boxes
     lost contact and no pile ever slept. A test turns a stack of two boxes
     200 ways to catch this.
-- **What's left** in a contact, in thread-ms at step 60: the exact test
-  about 1,040, finding the two bodies 430, the warm-start lookup 420, and
-  building the contact about 500. Finding each leaf's warm run once rather
-  than once per pair saved nothing, because the run was already cached.
+- **Many box pairs at once.** A group's box pairs run their 15 axes
+  together in `native/separate.rs`, one pair per SIMD lane, then each pair
+  that touches is clipped on its own. A batch has no early exit, but every
+  lane's answer matches the one-pair test, and a test checks that.
+  - 8 lanes with AVX2 saved 1.8 ms and 4 lanes 1.0 ms. The lane count is
+    picked when the program starts rather than at build time, so one binary
+    runs on any x86-64. `ENGINE_SAT_LANES=1` or `4` forces the others.
+  - Building for the native CPU instead changed the whole step by under 2%,
+    so the compiler wasn't finding this on its own.
+- **What's left** in a contact, in thread-ms at step 60, before the batched
+  box test: the exact test about 1,040, finding the two bodies 430, the
+  warm-start lookup 420, and building the contact about 500. Finding each
+  leaf's warm run once rather than once per pair saved nothing, because the
+  run was already cached.
 - **Reusing last step's contact didn't pay.** A contact kept B's pose in
   A's frame from its last test, and while B's farthest point stayed within
   a tolerance of that pose, its points were carried along instead of

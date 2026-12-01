@@ -3,6 +3,8 @@
 //! Each world with physics components gets a [`Physics`] system that owns one
 //! backend. `ENGINE_PHYSICS` picks the backend. See docs/notes/physics.md.
 
+#![feature(portable_simd)]
+
 pub mod backend;
 mod components;
 mod native;

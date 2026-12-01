@@ -35,6 +35,7 @@ impl Bvh
 ```rust
 impl Manifold
   pub fn points(&self) -> &[(Vec3, f32)]
+impl Sat
 impl Poly
 ```
 
@@ -59,6 +60,7 @@ impl Writer<'_>
 
 ```rust
 impl Body
+impl Pair
 impl Warm
 impl Hasher for Fx
 impl WarmCache

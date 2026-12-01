@@ -7,6 +7,7 @@ mod avbd;
 mod bvh;
 mod collide;
 mod contacts;
+mod separate;
 use crate::par;
 mod shape;
 mod solver;
@@ -18,9 +19,9 @@ use std::time::{Duration, Instant};
 
 use glam::{Quat, Vec3};
 
-use crate::backend::{BodyDesc, BodyKind, PhysicsBackend};
+use crate::backend::{BodyDesc, BodyKind, PhysicsBackend, Shape};
 use bvh::{Aabb, Bvh, Four};
-use collide::Placed;
+use collide::{BoxPair, Manifold, Placed};
 use contacts::Contacts;
 use shape::Collider;
 
@@ -128,6 +129,39 @@ struct Contact {
     restitution: f32,
     points: [ContactPoint; 4],
     count: usize,
+}
+
+/// Two tree items that may touch, as bodies and shape indices in their contact's order.
+#[derive(Clone, Copy)]
+struct Pair {
+    finder: u32,
+    other: u32,
+    a: usize,
+    sa: usize,
+    b: usize,
+    sb: usize,
+    speculative: f32,
+}
+
+impl Pair {
+    /// The pair's box test input, when both shapes are boxes.
+    fn boxes(&self, bodies: &[Body]) -> Option<BoxPair> {
+        let (a, b) = (&bodies[self.a], &bodies[self.b]);
+        let (Shape::Cuboid { half_extents: ha }, Shape::Cuboid { half_extents: hb }) =
+            (a.shapes[self.sa].shape, b.shapes[self.sb].shape)
+        else {
+            return None;
+        };
+        let (qa, qb, d) = (a.rotation, b.rotation, b.position - a.position);
+        Some(BoxPair {
+            qa,
+            qb,
+            d,
+            ha,
+            hb,
+            speculative: self.speculative,
+        })
+    }
 }
 
 /// The impulses a contact ended its last step with, used to start the next.
@@ -560,6 +594,7 @@ impl Native {
         let leaves = this.awake_tree.items();
         contacts.search(leaves.len(), par::LEAVES, |r, out| {
             let (mut near, mut touching) = (Vec::new(), <[Vec<u32>; GROUP]>::default());
+            let (mut pairs, mut boxes, mut sats) = (Vec::new(), Vec::new(), Vec::new());
             let groups = r.clone().step_by(GROUP).map(|s| s..(s + GROUP).min(r.end));
             for g in groups {
                 let group = &leaves[g.clone()];
@@ -590,8 +625,28 @@ impl Native {
                 for (_, id) in group {
                     this.warm.runs.get(*id as usize).map(prefetch);
                 }
+                pairs.clear();
+                boxes.clear();
                 for ((_, id), found) in group.iter().zip(&touching) {
-                    out.extend(found.iter().filter_map(|&o| this.contact(*id, o, dt)));
+                    pairs.extend(found.iter().filter_map(|&o| this.pair(*id, o, dt)));
+                }
+                boxes.extend(pairs.iter().filter_map(|p| p.boxes(&this.bodies)));
+                separate::separate(&boxes, &mut sats);
+                let mut sats = sats.iter();
+                for p in &pairs {
+                    let (a, b) = (this.bodies[p.a].placed(p.sa), this.bodies[p.b].placed(p.sb));
+                    let m = match p.boxes(&this.bodies) {
+                        Some(q) => collide::box_contact(
+                            &a,
+                            q.ha,
+                            &b,
+                            q.hb,
+                            q.speculative,
+                            *sats.next().unwrap(),
+                        ),
+                        None => collide::collide(&a, &b, p.speculative),
+                    };
+                    out.extend(this.contact_of(p, &m));
                 }
             }
         });
@@ -638,8 +693,8 @@ impl Native {
         out
     }
 
-    /// The contact between two tree items, if their shapes are close enough to touch this step.
-    fn contact(&self, x: u32, y: u32, dt: f32) -> Option<Contact> {
+    /// Two tree items in the order their contact uses, if either body can move.
+    fn pair(&self, x: u32, y: u32, dt: f32) -> Option<Pair> {
         let ((mut ia, mut sa), (mut ib, mut sb)) = (unleaf(x), unleaf(y));
         let (a, b) = (&self.bodies[ia], &self.bodies[ib]);
         if ia == ib || (a.kind != BodyKind::Dynamic && b.kind != BodyKind::Dynamic) {
@@ -649,12 +704,33 @@ impl Native {
         if (a.serial, sa) > (b.serial, sb) {
             (ia, sa, ib, sb) = (ib, sb, ia, sa);
         }
-        let (a, b) = (&self.bodies[ia], &self.bodies[ib]);
-        let speculative = SPECULATIVE + a.reach(dt) + b.reach(dt);
-        let m = collide::collide(&a.placed(sa), &b.placed(sb), speculative);
+        let speculative = SPECULATIVE + self.bodies[ia].reach(dt) + self.bodies[ib].reach(dt);
+        Some(Pair {
+            finder: x,
+            other: y,
+            a: ia,
+            sa,
+            b: ib,
+            sb,
+            speculative,
+        })
+    }
+
+    /// The contact of a pair whose shapes were tested into `m`, if they touch.
+    fn contact_of(&self, p: &Pair, m: &Manifold) -> Option<Contact> {
         if m.count == 0 {
             return None;
         }
+        let Pair {
+            finder: x,
+            other: y,
+            a: ia,
+            sa,
+            b: ib,
+            sb,
+            ..
+        } = *p;
+        let (a, b) = (&self.bodies[ia], &self.bodies[ib]);
         let key = pair_key(a, sa, b, sb);
         let (ca, cb) = (&a.shapes[sa], &b.shapes[sb]);
         let mut c = Contact {

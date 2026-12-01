@@ -407,12 +407,55 @@ fn reach(u: &Axes, h: Vec3, n: Vec3) -> f32 {
 }
 
 /// Separating axis test over the 15 axes, then a face clip or an edge pair.
-/// Note: the axes are tested in A's frame from one relative rotation, as in Gottschalk's OBB test.
 fn boxes(a: &Placed, ha: Vec3, b: &Placed, hb: Vec3, speculative: f32) -> Manifold {
-    let (ua, ub) = (axes(a.rotation), axes(b.rotation));
+    let pair = BoxPair {
+        qa: a.rotation,
+        qb: b.rotation,
+        d: b.center - a.center,
+        ha,
+        hb,
+        speculative,
+    };
+    box_contact(a, ha, b, hb, speculative, box_sat(&pair))
+}
+
+/// Two boxes' turns, the offset from A's center to B's, their half sizes and the speculative gap.
+#[derive(Clone, Copy)]
+pub(super) struct BoxPair {
+    pub qa: Quat,
+    pub qb: Quat,
+    pub d: Vec3,
+    pub ha: Vec3,
+    pub hb: Vec3,
+    pub speculative: f32,
+}
+
+/// Whether an axis keeps two boxes apart, and if not each box's deepest face and the deepest edge pair.
+/// Each comes with its separation.
+#[derive(Clone, Copy)]
+pub(super) struct Sat {
+    pub apart: bool,
+    pub fa: (f32, usize),
+    pub fb: (f32, usize),
+    pub edge: (f32, usize, usize),
+}
+
+impl Sat {
+    const APART: Sat = Sat {
+        apart: true,
+        fa: (0.0, 0),
+        fb: (0.0, 0),
+        edge: (0.0, 0, 0),
+    };
+}
+
+/// The separating axis test of one box pair. `separate` runs the same test on many at once.
+/// Note: the axes are tested in A's frame from one relative rotation, as in Gottschalk's OBB test.
+pub(super) fn box_sat(p: &BoxPair) -> Sat {
+    let (ua, ub, ha, hb, speculative) = (axes(p.qa), axes(p.qb), p.ha, p.hb, p.speculative);
     let r: [Vec3; 3] = ua.map(|u| Vec3::new(u.dot(ub[0]), u.dot(ub[1]), u.dot(ub[2])));
     let abs = r.map(Vec3::abs);
-    let t = Vec3::from_array(ua.map(|u| u.dot(b.center - a.center)));
+    let t = Vec3::from_array(ua.map(|u| u.dot(p.d)));
     let column = |j: usize| Vec3::new(r[0][j], r[1][j], r[2][j]);
     let abs_column = |j: usize| Vec3::new(abs[0][j], abs[1][j], abs[2][j]);
     let mut fa = (f32::MIN, 0);
@@ -420,14 +463,14 @@ fn boxes(a: &Placed, ha: Vec3, b: &Placed, hb: Vec3, speculative: f32) -> Manifo
     for i in 0..3 {
         let s = t[i].abs() - ha[i] - hb.dot(abs[i]);
         if s > speculative {
-            return Manifold::default();
+            return Sat::APART;
         }
         if s > fa.0 {
             fa = (s, i);
         }
         let s = t.dot(column(i)).abs() - hb[i] - ha.dot(abs_column(i));
         if s > speculative {
-            return Manifold::default();
+            return Sat::APART;
         }
         if s > fb.0 {
             fb = (s, i);
@@ -448,13 +491,39 @@ fn boxes(a: &Placed, ha: Vec3, b: &Placed, hb: Vec3, speculative: f32) -> Manifo
             let reach_b = hb[j1] * abs[i][j2] + hb[j2] * abs[i][j1];
             let s = (along - reach_a - reach_b) / len;
             if s > speculative {
-                return Manifold::default();
+                return Sat::APART;
             }
             if s > edge.0 {
                 edge = (s, i, j);
             }
         }
     }
+    Sat {
+        apart: false,
+        fa,
+        fb,
+        edge,
+    }
+}
+
+/// The points of two boxes after their separating axis test.
+pub(super) fn box_contact(
+    a: &Placed,
+    ha: Vec3,
+    b: &Placed,
+    hb: Vec3,
+    speculative: f32,
+    Sat {
+        apart,
+        fa,
+        fb,
+        edge,
+    }: Sat,
+) -> Manifold {
+    if apart {
+        return Manifold::default();
+    }
+    let (ua, ub) = (axes(a.rotation), axes(b.rotation));
     // Faces win near-ties, so a resting box keeps the same contact type from step to step.
     let b_face = fb.0 > 0.98 * fa.0 + 0.5 * SLOP;
     let face = if b_face { fb.0 } else { fa.0 };
