@@ -8,7 +8,7 @@ use std::f32::consts::PI;
 use std::ops::Range;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use glam::{Mat3, Quat, Vec3};
+use glam::{Mat3, Mat3A, Quat, Vec3, Vec3A};
 
 use super::contacts::Contacts;
 use super::{Body, Contact, Laps, SLOP};
@@ -29,6 +29,20 @@ const MAX_ROTATION: f32 = 0.25 * PI;
 /// The farthest a force carried over from last step can push two bodies apart.
 /// Note: uncapped, a force left from an impact burst a resting stack and drove boxes through the floor.
 const CARRY_GAP: f32 = 2.0 * SLOP;
+
+/// How many bodies ahead a color's loop starts loading constraints.
+/// Note: a body's constraints are scattered, and waiting on them was a fifth of its step.
+const AHEAD: usize = 2;
+
+/// Starts loading `v` into cache.
+fn prefetch<T>(v: &T) {
+    #[cfg(target_arch = "x86_64")]
+    for line in (0..size_of::<T>()).step_by(64) {
+        let at = (v as *const T as *const i8).wrapping_add(line);
+        // SAFETY: a prefetch never faults.
+        unsafe { std::arch::x86_64::_mm_prefetch(at, std::arch::x86_64::_MM_HINT_T0) };
+    }
+}
 
 /// Motion since the step began, with the turn as a rotation vector.
 #[derive(Clone, Copy, Default)]
@@ -66,28 +80,40 @@ struct Point {
     k: Vec3,
 }
 
+/// Note: the points come last, so a contact with few of them spans fewer cache lines.
+#[repr(C)]
 struct Constraint {
     a: u32,
     b: u32,
     /// The contact it was made from, which gets its forces back at the end.
     contact: u32,
-    basis: [Vec3; 3],
     friction: f32,
-    points: [Point; 4],
     count: usize,
+    basis: [Vec3; 3],
+    points: [Point; 4],
 }
 
 impl Constraint {
     /// Note: linear in the bodies' motion, so each iteration skips the collision test.
-    fn error(&self, p: &Point, a: Delta, b: Delta) -> Vec3 {
-        let d = (b.p + b.r.cross(p.rb)) - (a.p + a.r.cross(p.ra));
-        p.c0 + Vec3::from_array(self.basis.map(|dir| dir.dot(d)))
+    fn error(&self, p: &Point, a: Delta, b: Delta) -> Vec3A {
+        let (ra, rb) = (Vec3A::from(p.ra), Vec3A::from(p.rb));
+        let at_b = Vec3A::from(b.p) + Vec3A::from(b.r).cross(rb);
+        let d = at_b - (Vec3A::from(a.p) + Vec3A::from(a.r).cross(ra));
+        Vec3A::from(p.c0) + self.basis().transpose() * d
+    }
+
+    fn basis(&self) -> Mat3A {
+        Mat3A::from_cols(
+            self.basis[0].into(),
+            self.basis[1].into(),
+            self.basis[2].into(),
+        )
     }
 
     /// The force at error `c`, and whether friction held without reaching its limit.
     /// The normal only pushes, and friction stays inside its cone.
-    fn force(&self, p: &Point, c: Vec3) -> (Vec3, bool) {
-        let mut f = p.k * c + p.lambda;
+    fn force(&self, p: &Point, c: Vec3A) -> (Vec3A, bool) {
+        let mut f = Vec3A::from(p.k) * c + Vec3A::from(p.lambda);
         f.x = f.x.min(0.0);
         let bound = -f.x * self.friction;
         let len = (f.y * f.y + f.z * f.z).sqrt();
@@ -95,7 +121,7 @@ impl Constraint {
             return (f, true);
         }
         let scale = if len > 0.0 { bound / len } else { 0.0 };
-        (Vec3::new(f.x, f.y * scale, f.z * scale), false)
+        (Vec3A::new(f.x, f.y * scale, f.z * scale), false)
     }
 }
 
@@ -320,7 +346,13 @@ pub(super) fn solve(
             let constraint = |end: u32| constraint(cs, end);
             let solve_color = |list: &[u32], skip_edge: bool| {
                 par::split(list.len(), par::CONSTRAINTS, |s| {
-                    for &k in &list[s] {
+                    let list = &list[s];
+                    for (i, &k) in list.iter().enumerate() {
+                        if let Some(&ahead) = list.get(i + AHEAD) {
+                            for e in edges(ahead as usize) {
+                                prefetch(constraint(e.end));
+                            }
+                        }
                         if skip_edge && on_edge[k as usize] {
                             continue;
                         }
@@ -347,9 +379,11 @@ pub(super) fn solve(
                     solve_color(&list[from..to], teams > 1);
                 }
             });
+            laps.lap("avbd bodies");
             for list in &edge_colors {
                 solve_color(list, false);
             }
+            laps.lap("avbd team edge");
         }
         let read = |k: u32| {
             let (t, j) = cut.at(k as usize);
@@ -367,7 +401,7 @@ pub(super) fn solve(
         });
     }
 
-    laps.lap("avbd iterate");
+    laps.lap("avbd dual");
     drop(picks);
     let out = contacts.shared();
     par::on_teams(|t| {
@@ -651,8 +685,8 @@ fn team_part(n: usize, t: usize) -> Range<usize> {
     n * before / total..n * (before + size(&teams[t])) / total
 }
 
-fn outer(a: Vec3, b: Vec3) -> Mat3 {
-    Mat3::from_cols(a * b.x, a * b.y, a * b.z)
+fn outer(a: Vec3A, b: Vec3A) -> Mat3A {
+    Mat3A::from_cols(a * b.x, a * b.y, a * b.z)
 }
 
 /// One Newton step on body `k`'s pose, with every other body held where it is.
@@ -665,47 +699,55 @@ fn step_body<'a>(
     inv_h2: f32,
 ) -> Delta {
     let xk = read(k);
-    let mut lin = Mat3::from_diagonal(Vec3::splat(m.mass * inv_h2));
-    let mut ang = m.inertia * inv_h2;
-    let mut cross = Mat3::ZERO;
-    let mut g_lin = (xk.p - m.target.p) * (m.mass * inv_h2);
-    let mut g_ang = ang * (xk.r - m.target.r);
-    for &Edge { end: e, .. } in edges {
+    let mh = m.mass * inv_h2;
+    let mut lin = Mat3A::from_diagonal(Vec3::splat(mh));
+    let mut ang = Mat3A::from(m.inertia) * inv_h2;
+    let mut cross = Mat3A::ZERO;
+    let mut g_lin = Vec3A::from(xk.p - m.target.p) * mh;
+    let mut g_ang = ang * Vec3A::from(xk.r - m.target.r);
+    for &Edge { end: e, other } in edges {
         let c = constraint(e);
-        let (xa, xb) = (read(c.a), read(c.b));
+        let is_b = e & 1 == 1;
+        let xo = read(other);
+        let (xa, xb) = if is_b { (xo, xk) } else { (xk, xo) };
+        let sign = if is_b { 1.0 } else { -1.0 };
+        let basis = c.basis();
+        let dirs = [basis.x_axis, basis.y_axis, basis.z_axis];
+        // Note: the linear and cross blocks are linear in each point's stiffness and arm, so they sum per row first.
+        let (mut ks, mut kr, mut fs, mut torque) =
+            (Vec3A::ZERO, [Vec3A::ZERO; 3], Vec3A::ZERO, Vec3A::ZERO);
         for p in &c.points[..c.count] {
             let err = c.error(p, xa, xb);
             let (f, _) = c.force(p, err);
-            let mut k = p.k;
+            let mut k = Vec3A::from(p.k);
             // Note: an open contact is only as stiff as it takes to cancel its force.
             if f.x == 0.0 && err.x > 0.0 {
                 k.x = (-p.lambda.x / err.x).min(k.x);
             }
-            let (sign, r) = if e & 1 == 1 {
-                (1.0, p.rb)
-            } else {
-                (-1.0, p.ra)
-            };
-            for (i, &dir) in c.basis.iter().enumerate() {
-                let (jl, ja) = (dir * sign, r.cross(dir) * sign);
-                let kj = jl * k[i];
-                (lin, ang, cross) = (
-                    lin + outer(jl, kj),
-                    ang + outer(ja, ja * k[i]),
-                    cross + outer(ja, kj),
-                );
-                g_lin += jl * f[i];
-                g_ang += ja * f[i];
+            let r = Vec3A::from(if is_b { p.rb } else { p.ra });
+            for i in 0..3 {
+                let ja = r.cross(dirs[i]);
+                ang += outer(ja, ja * k[i]);
+                kr[i] += r * k[i];
             }
+            ks += k;
+            fs += f;
+            torque += r.cross(basis * f);
         }
+        for i in 0..3 {
+            lin += outer(dirs[i], dirs[i] * ks[i]);
+            cross += outer(kr[i].cross(dirs[i]), dirs[i]);
+        }
+        g_lin += basis * fs * sign;
+        g_ang += torque * sign;
     }
     let lin_inv = lin.inverse();
     let b = cross * lin_inv;
     let dr = (ang - b * cross.transpose()).inverse() * (g_ang - b * g_lin);
     let dp = lin_inv * (g_lin - cross.transpose() * dr);
     Delta {
-        p: xk.p - dp,
-        r: xk.r - dr,
+        p: xk.p - Vec3::from(dp),
+        r: xk.r - Vec3::from(dr),
     }
 }
 
@@ -715,7 +757,7 @@ fn update_dual(c: &mut Constraint, read: &impl Fn(u32) -> Delta) {
         let err = c.error(&c.points[i], xa, xb);
         let (f, held) = c.force(&c.points[i], err);
         let p = &mut c.points[i];
-        p.lambda = f;
+        p.lambda = f.into();
         if f.x < 0.0 {
             p.k.x = (p.k.x + BETA * err.x.abs()).min(K_MAX);
             if held {

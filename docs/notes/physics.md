@@ -127,11 +127,11 @@ default pool at a 1/24 step, in ms per step:
 
 | Phase | `avbd` | `native` |
 |---|---|---|
-| contacts | 45.7 | 44.2 |
-| solve | 174.5 (prepare 36.7, color 14.4, iterate 113.2, finish 10.2) | 314.9 |
-| sleep | 8.0 | 9.8 |
-| moved, awake list, tree order, warm cache | 8.4 | 7.8 |
-| step | 236.6 | 376.7 |
+| contacts | 46.0 | 44.2 |
+| solve | 152 (prepare 38, color 14, bodies 79, team edge 6.7, dual 3.9, finish 10.2) | 314.9 |
+| sleep | 8.2 | 9.8 |
+| moved, awake list, tree order, warm cache | 7.4 | 7.8 |
+| step | 212 | 376.7 |
 
 As piles settle, sleep grows to about 28 ms and the warm cache to 10 ms, from
 rebuilding the trees of resting bodies.
@@ -587,6 +587,22 @@ step per frame with 6 iterations and no substeps.
   so after the first round only those are looked at. The colors follow from
   the ranks alone, so they come out the same.
 - **Memory.** A contact point is 60 bytes, against about 226 in `native`.
+- **The body pass is most of the step.** At 1M boxes its six iterations
+  took 102 ms of a 234 ms step, against 4 ms for the six dual updates over
+  the same contacts. So it was waiting and computing, not streaming memory.
+  - A body's constraints sit at random places, and loading them was a fifth
+    of its time. The loop now prefetches the constraints of the body two
+    ahead in its list, and a constraint keeps its header before its points.
+    That made 102 ms into 85 ms. Prefetching further ahead, or the
+    neighbours' positions too, did not help.
+  - The body's own position is read once, and each constraint reads only
+    the other end. The linear and cross blocks are summed per row of the
+    contact frame before the outer products, since they are linear in each
+    point's stiffness and arm. The math runs on `Vec3A`/`Mat3A`. That made
+    85 ms into 78 ms.
+  - Each color's dispatch keeps about 40 of a team's threads busy. Colors of
+    a few hundred bodies cost about 150 µs each, and the team-edge pass is
+    mostly those. Both are left as is.
 
 The paper's settings, with two changes found on a 20-box stack and a
 1,000-box pile:

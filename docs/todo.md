@@ -23,6 +23,7 @@
 - physics: `avbd` ignores restitution, so nothing bounces
 - physics: `avbd` doesn't pin sticking contact points, the paper's static friction aid
 - physics: only `avbd`'s solve buffers sit on their team's node. Trees, pairs, coloring and sleep still use main's memory
+- physics: `avbd` dispatches every color, so a color of a few hundred bodies costs ~150 µs and the team-edge pass is mostly that
 
 ## Put off
 
