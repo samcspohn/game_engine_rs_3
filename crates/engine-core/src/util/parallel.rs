@@ -275,6 +275,14 @@ impl Pool {
         }
     }
 
+    /// See `my_thread_pool::ThreadPool::reserve_from`.
+    /// Note: the chunked backends ignore it, as they ignore `Split::workers`.
+    pub fn reserve_from(&self, from: usize) {
+        if let Pool::MyPool(p) = self {
+            p.reserve_from(from)
+        }
+    }
+
     /// Fire-and-forget: run `f` on a pool thread, concurrently with any
     /// `parallel_for` dispatches. On [`BackendKind::MyPool`] the task
     /// occupies one worker for its whole duration and that worker leaves
@@ -331,7 +339,9 @@ pub mod global {
     pub fn init_pinned(kind: BackendKind, num_threads: usize, cpus: &[usize]) -> bool {
         let ok = POOL.set(Pool::pinned(kind, num_threads, cpus)).is_ok();
         if ok {
-            PINNED.set(cpus.to_vec()).expect("PINNED is set only with POOL");
+            PINNED
+                .set(cpus.to_vec())
+                .expect("PINNED is set only with POOL");
         }
         ok
     }
@@ -344,20 +354,20 @@ pub mod global {
         pub threads: Range<usize>,
     }
 
-    /// Participants `0..n` cut into runs that sit on one NUMA node each.
+    /// Participants `among` cut into runs that sit on one NUMA node each.
     /// An unpinned pool is a single run.
-    pub fn node_teams(n: usize) -> Vec<Team> {
-        let n = n.min(num_threads());
+    pub fn node_teams(among: Range<usize>) -> Vec<Team> {
+        let among = among.start..among.end.min(num_threads());
         let topology = crate::util::numa::NumaTopology::detect();
         let (Some(cpus), Ok(topology)) = (PINNED.get(), topology) else {
             return vec![Team {
                 node: None,
-                threads: 0..n,
+                threads: among,
             }];
         };
         let node = |p: usize| topology.node_of_cpu(cpus[p % cpus.len()]);
         let mut teams: Vec<Team> = Vec::new();
-        for p in 0..n {
+        for p in among {
             match teams.last_mut() {
                 Some(t) if t.node == node(p) => t.threads.end = p + 1,
                 _ => teams.push(Team {
@@ -390,6 +400,11 @@ pub mod global {
     #[inline]
     pub fn num_threads() -> usize {
         pool().num_threads()
+    }
+
+    /// See [`Pool::reserve_from`].
+    pub fn reserve_from(from: usize) {
+        pool().reserve_from(from)
     }
 
     /// See [`Pool::slot`].

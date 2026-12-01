@@ -15,9 +15,7 @@ use crate::backend::{self, BodyDesc, BodyKind, PhysicsBackend, ShapeDesc};
 use crate::components::{BoxCollider, CapsuleCollider, Collider, RigidBody, SphereCollider};
 use crate::par;
 
-pub const STEP: f32 = 1.0 / 30.0;
-/// Note: time past this many steps is dropped, so a slow frame can't make physics fall further behind.
-const MAX_STEPS: f32 = 4.0;
+pub const STEP: f32 = 1.0 / 24.0;
 const TRACE_EVERY: Duration = Duration::from_secs(2);
 
 pub struct Physics {
@@ -31,9 +29,26 @@ pub struct Physics {
     gone: BTreeSet<u32>,
     kinematic: BTreeSet<u32>,
     pending: f32,
-    /// Note: while a step costs more than the time it covers, catching up only makes the sim slower.
-    slow: bool,
+    /// The newest finished poses, and where each body was before them.
+    to: Vec<(u32, Vec3, Quat)>,
+    from: Vec<(Vec3, Quat)>,
+    /// By key, the body's pose in the newest results it was in.
+    last: Vec<Last>,
+    /// Counts the results written, so a key's `Last::epoch` says whether the newest held it.
+    epoch: u32,
+    /// Time since the newest results came, and the time they blend over.
+    since: f32,
+    span: f32,
+    /// Off with `ENGINE_PHYSICS_INTERPOLATE=0`, so frames write each finished step once as it comes.
+    interpolate: bool,
     trace: Option<Trace>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Last {
+    pose: (Vec3, Quat),
+    /// 0 for a key whose body changed since, so it starts from its next pose instead of blending in.
+    epoch: u32,
 }
 
 struct Job {
@@ -72,6 +87,12 @@ struct Trace {
 impl Physics {
     pub fn new(backend: backend::Backend) -> Self {
         let trace = std::env::var_os("ENGINE_PHYSICS_TRACE").map(|_| Trace::default());
+        let interpolate =
+            std::env::var("ENGINE_PHYSICS_INTERPOLATE").map_or(true, |v| match v.as_str() {
+                "1" => true,
+                "0" => false,
+                _ => panic!("ENGINE_PHYSICS_INTERPOLATE must be 0 or 1, got {v:?}"),
+            });
         let job = Job {
             backend: (backend.make)(),
             poses: Vec::new(),
@@ -87,9 +108,77 @@ impl Physics {
             gone: BTreeSet::new(),
             kinematic: BTreeSet::new(),
             pending: 0.0,
-            slow: false,
+            to: Vec::new(),
+            from: Vec::new(),
+            last: Vec::new(),
+            epoch: 0,
+            since: 0.0,
+            span: 0.0,
+            interpolate,
             trace,
         }
+    }
+
+    fn forget(&mut self, key: u32) {
+        if let Some(l) = self.last.get_mut(key as usize) {
+            l.epoch = 0;
+        }
+    }
+
+    /// Takes the finished job's poses as the newest, and finishes the bodies they no longer hold.
+    fn take(&mut self, h: &TransformHierarchy, job: &mut Job) {
+        std::mem::swap(&mut job.poses, &mut self.to);
+        let gone = &self.gone;
+        self.to.retain(|(k, _, _)| !gone.contains(k));
+        let (was, epoch) = (self.epoch, self.epoch + 1);
+        let keys = self.to.iter().map(|&(k, _, _)| k as usize + 1);
+        let len = keys.max().unwrap_or(0).max(self.last.len());
+        self.last.resize(len, Last::default());
+        let last = par::Shared::new(&mut self.last);
+        let to = &self.to;
+        par::fill_into(&mut self.from, to.len(), par::BODIES, |i| {
+            let (k, p, q) = to[i];
+            // SAFETY: a key is in the results once.
+            let l = unsafe { last.get(k as usize) };
+            let from = if l.epoch == 0 { (p, q) } else { l.pose };
+            *l = Last {
+                pose: (p, q),
+                epoch,
+            };
+            from
+        });
+        // Note: a body the old results moved and the new ones don't went to sleep, so it ends where it was headed.
+        let last = &self.last;
+        let old = &job.poses;
+        write_back(h, old.len(), |i| {
+            let (k, p, q) = old[i];
+            (last[k as usize].epoch == was).then_some((k, p, q))
+        });
+        (self.epoch, self.since) = (epoch, 0.0);
+        self.span = (STEP * job.steps as f32).max(job.took.as_secs_f32());
+    }
+
+    /// Writes each body's pose blended between its last two, by the time since the newest came.
+    fn blend(&mut self, h: &TransformHierarchy, dt: f32) {
+        // Note: the last frame already wrote the newest poses whole.
+        let written = match self.interpolate {
+            true => self.since - dt >= self.span,
+            false => self.since > 0.0,
+        };
+        if written {
+            return;
+        }
+        let a = match self.interpolate {
+            true => (self.since / self.span).min(1.0),
+            false => 1.0,
+        };
+        let (to, from, last, epoch) = (&self.to, &self.from, &self.last, self.epoch);
+        write_back(h, to.len(), |i| {
+            let (k, p, q) = to[i];
+            let (fp, fq) = from[i];
+            // Note: a body changed since has a new pose coming, so nothing is written for it.
+            (last[k as usize].epoch == epoch).then(|| (k, fp.lerp(p, a), fq.lerp(q, a)))
+        });
     }
 
     pub fn backend_name(&self) -> &'static str {
@@ -106,22 +195,24 @@ impl Physics {
             let _finished = Finished(running);
             let mut job = job.lock().unwrap();
             let job = &mut *job;
-            for change in changes {
-                match change {
-                    Change::Insert(key, body) => job.backend.insert(key, &body),
-                    Change::Remove(key) => job.backend.remove(key),
-                    Change::Kinematic(key, p, q) => job.backend.set_kinematic_pose(key, p, q),
+            par::on_physics(|| {
+                for change in changes {
+                    match change {
+                        Change::Insert(key, body) => job.backend.insert(key, &body),
+                        Change::Remove(key) => job.backend.remove(key),
+                        Change::Kinematic(key, p, q) => job.backend.set_kinematic_pose(key, p, q),
+                    }
                 }
-            }
-            let start = Instant::now();
-            for _ in 0..steps {
-                job.backend.step(STEP);
-            }
-            (job.steps, job.took) = (steps, start.elapsed());
-            if steps > 0 {
-                job.backend.moved(&mut job.poses);
-                job.fresh = true;
-            }
+                let start = Instant::now();
+                for _ in 0..steps {
+                    job.backend.step(STEP);
+                }
+                (job.steps, job.took) = (steps, start.elapsed());
+                if steps > 0 {
+                    job.backend.moved(&mut job.poses);
+                    job.fresh = true;
+                }
+            });
         });
     }
 
@@ -159,6 +250,7 @@ pub(crate) fn sync(world: &mut World, e: Entity) {
             physics.gone.insert(e.id);
         }
     }
+    physics.forget(e.id);
 }
 
 fn describe(world: &World, e: Entity) -> Option<BodyDesc> {
@@ -237,11 +329,15 @@ fn write_global(
     g.set_rotation(rotation);
 }
 
-fn write_back(h: &TransformHierarchy, poses: &[(u32, Vec3, Quat)]) {
-    par::split(poses.len(), WRITES, |r| {
+fn write_back(
+    h: &TransformHierarchy,
+    n: usize,
+    pose: impl Fn(usize) -> Option<(u32, Vec3, Quat)> + Sync,
+) {
+    par::split(n, WRITES, |r| {
         // Every body of one parent would otherwise queue on that parent's lock.
         let mut parent = None;
-        for &(k, p, q) in &poses[r] {
+        for (k, p, q) in r.filter_map(&pose) {
             write_global(h, k, p, q, &mut parent);
         }
     });
@@ -253,35 +349,29 @@ const WRITES: par::Work = par::Work {
 };
 
 impl System for Physics {
-    /// Writes back the newest finished step, then starts the next job once the last one is done.
+    /// Blends between the two newest finished steps, and starts the next job once the last one is done.
     fn step(&mut self, world: &World, dt: f32) {
-        let most = if self.slow { 1.0 } else { MAX_STEPS };
-        self.pending = (self.pending + dt).min(STEP * most);
-        if self.running.load(Ordering::Acquire) {
-            return;
-        }
+        // Note: a job takes one step, so time owed past that is dropped rather than caught up.
+        self.pending = (self.pending + dt).min(STEP);
+        self.since += dt;
         let h = world.hierarchy();
+        let start = Instant::now();
+        let idle = !self.running.load(Ordering::Acquire);
         let job = self.job.clone();
-        let mut job = job.lock().unwrap();
-        if std::mem::take(&mut job.fresh) {
-            let start = Instant::now();
-            let gone = &self.gone;
-            job.poses.retain(|(k, _, _)| !gone.contains(k));
-            write_back(h, &job.poses);
-            self.slow = job.took > Duration::from_secs_f32(STEP * job.steps as f32);
-            if let Some(trace) = &mut self.trace {
-                trace.record(
-                    self.name,
-                    job.backend.len(),
-                    job.steps,
-                    job.took,
-                    start.elapsed(),
-                );
-            }
-        }
+        let mut job = idle.then(|| job.lock().unwrap());
+        let fresh = job.as_deref_mut().filter(|j| j.fresh);
+        let taken = fresh.map(|j| {
+            j.fresh = false;
+            self.take(h, j);
+            (j.backend.len(), j.steps, j.took)
+        });
         drop(job);
-        let steps = (self.pending / STEP) as u32;
-        if steps == 0 && self.changes.is_empty() {
+        self.blend(h, dt);
+        if let (Some(trace), Some((bodies, steps, took))) = (&mut self.trace, taken) {
+            trace.record(self.name, bodies, steps, took, start.elapsed());
+        }
+        let steps = (self.pending >= STEP) as u32;
+        if !idle || (steps == 0 && self.changes.is_empty()) {
             return;
         }
         self.pending -= steps as f32 * STEP;
@@ -327,10 +417,14 @@ mod tests {
 
     use super::*;
 
-    /// Waits for the frame's physics job, so each frame steps the same as one without a background.
     fn frame(w: &WorldHandle) {
+        frame_of(w, STEP);
+    }
+
+    /// Waits for the frame's physics job, so each frame steps the same as one without a background.
+    fn frame_of(w: &WorldHandle, dt: f32) {
         unsafe { worlds::apply_pending(std::slice::from_ref(w)) };
-        worlds::sweep_all(std::slice::from_ref(w), STEP);
+        worlds::sweep_all(std::slice::from_ref(w), dt);
         if let Some(p) = unsafe { w.get_mut() }.system_mut::<Physics>() {
             p.wait();
         }
@@ -370,5 +464,36 @@ mod tests {
         frame(&w);
         let physics = unsafe { w.get_mut() }.system_mut::<Physics>().unwrap();
         assert_eq!(physics.job.lock().unwrap().backend.len(), 1);
+    }
+
+    #[test]
+    fn a_falling_box_moves_every_frame_between_steps() {
+        let _ = global::init(BackendKind::MyPool, 4);
+        let w = engine_core::new_world();
+        let id = Arc::new(AtomicU32::new(0));
+        let seen = id.clone();
+        let high = _Transform {
+            position: Vec3::new(0.0, 100.0, 0.0),
+            .._Transform::default()
+        };
+        w.spawn(high, move |mut e| {
+            seen.store(e.id().id, Ordering::Relaxed);
+            e.add_component(RigidBody::default())
+                .add_component(BoxCollider::default());
+        });
+        frame_of(&w, STEP / 2.0);
+        unsafe { w.get_mut() }
+            .system_mut::<Physics>()
+            .unwrap()
+            .interpolate = true;
+        let e = Entity::new(id.load(Ordering::Relaxed));
+        let y = |w: &WorldHandle| w.entity(e).transform().lock().get_position().y;
+        let mut heights = Vec::new();
+        for _ in 0..40 {
+            frame_of(&w, STEP / 2.0);
+            heights.push(y(&w));
+        }
+        let still = heights[10..].windows(2).filter(|h| h[1] >= h[0]).count();
+        assert_eq!(still, 0, "frames without motion in {heights:?}");
     }
 }

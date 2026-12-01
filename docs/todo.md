@@ -14,8 +14,6 @@
 - physics: a fixed body doesn't follow its transform when moved during play
 - physics: editing a collider during play doesn't rebuild its body
 - physics: a collider on a child entity isn't merged into its parent's body
-- physics: no interpolation between fixed steps, so motion moves in steps above the physics rate
-- physics: the background job shares the pool with the frame, so `avbd`'s teams don't get fixed workers
 - physics: `rapier-parallel` runs on a rayon pool of its own, not the engine's
 - physics: `native` colors contacts on one thread
 - physics: a `native` constraint always holds 4 points, so the solver is memory-bound past 32 threads

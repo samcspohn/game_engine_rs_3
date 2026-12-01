@@ -60,6 +60,7 @@ pub fn register_components()
 ### crates/engine-physics/src/par.rs
 
 ```rust
+impl Drop for Done
 impl Default for Placed<T>
 impl Placed<T>
   pub fn fill(&mut self, lens: &[usize], work: Work, f: impl Fn(usize, usize) -> T + Sync)
@@ -82,7 +83,7 @@ impl PhysicsBackend for Rapier
 ### crates/engine-physics/src/system.rs
 
 ```rust
-pub const STEP: f32 = 1.0 / 30.0;
+pub const STEP: f32 = 1.0 / 24.0;
 pub struct Physics
 impl Drop for Finished
 impl Physics

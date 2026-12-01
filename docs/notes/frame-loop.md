@@ -146,6 +146,14 @@ block is measured from `SEAM`. Without `SEAM`, the scatter appeared to grow
 subdivide the upload block. They exist because the first-used staging slot
 once ran ~13× slower than the other on identical work.
 
+## Sharing the pool with physics
+
+While a background physics step runs, its participants are reserved and the
+frame's dispatches recruit only below them, as described in
+[physics](physics.md). Staging stays full width otherwise, so each worker
+stages the range it just swept. Capping it at 16 workers took `--shapes
+1000000` from 885 to 680 FPS, because `sim_update` went from 300 to 900 µs.
+
 ## Knobs
 
 - `ENGINE_WAIT_MODE=frame` / F7: wait for the previous frame's fence instead

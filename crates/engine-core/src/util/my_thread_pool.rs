@@ -365,6 +365,8 @@ struct Shared {
     /// Excess tasks stay queued until an active drainer frees a slot or
     /// a worker re-idles below the cap.
     bg_cap: usize,
+    /// Participants from here up are kept for dispatches confined to them. See [`ThreadPool::reserve_from`].
+    reserved_from: AtomicUsize,
     /// `steal_order[p]`: peer participants in preference order (nearest
     /// first, wrapping). Sweeps visit each peer's cursor rows in this
     /// order.
@@ -887,6 +889,7 @@ impl ThreadPool {
             bg_queue: Injector::new(),
             bg_active: AtomicUsize::new(0),
             bg_cap: (n_workers / 2).max(1),
+            reserved_from: AtomicUsize::new(usize::MAX),
             steal_order,
         });
         let mut handles = Vec::with_capacity(n_workers);
@@ -934,6 +937,12 @@ impl ThreadPool {
     #[inline]
     pub fn background_cap(&self) -> usize {
         self.shared.bg_cap
+    }
+
+    /// Keeps participants `from..` for dispatches whose `Split::workers` starts at `from` or above.
+    /// Every other dispatch recruits below `from`, and `usize::MAX` lifts the reservation.
+    pub fn reserve_from(&self, from: usize) {
+        self.shared.reserved_from.store(from, Ordering::Relaxed);
     }
 
     /// Snapshot of the available-thread counter: workers that are idle
@@ -1042,7 +1051,12 @@ impl ThreadPool {
             .min(shared.num_threads - 1)
             .min(split.threads.max(1) - 1);
         let members = unsafe { &mut *slot.members.get() };
-        let claimed = claim_workers(shared, want, &split.workers, members);
+        let from = shared.reserved_from.load(Ordering::Relaxed);
+        let workers = match split.workers.start >= from {
+            true => split.workers.clone(),
+            false => split.workers.start..split.workers.end.min(from),
+        };
+        let claimed = claim_workers(shared, want, &workers, members);
         let n_participants = claimed + 1;
         unsafe {
             *slot.job.get() = Job {
@@ -1052,7 +1066,7 @@ impl ThreadPool {
                 size,
                 n_participants,
                 grain: split.grain.max(1) as u64,
-                thieves: (split.workers.start, split.workers.end),
+                thieves: (workers.start, workers.end),
             };
         }
         // Pre-count the claimed workers in `joiners` before anything can

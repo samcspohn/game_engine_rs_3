@@ -25,6 +25,43 @@ fn threads() -> usize {
     })
 }
 
+/// The frame keeps this fraction of the physics threads while a step runs.
+const FRAME_SHARE: usize = 8;
+
+/// The participants a step recruits from, above the frame's share.
+pub(super) fn workers() -> Range<usize> {
+    let end = threads();
+    end / FRAME_SHARE..end
+}
+
+/// Runs `f` on the physics share of the pool, which the frame's dispatches leave alone meanwhile.
+pub(crate) fn on_physics<R>(f: impl FnOnce() -> R) -> R {
+    static RUNNING: Mutex<usize> = Mutex::new(0);
+    struct Done;
+    impl Drop for Done {
+        fn drop(&mut self) {
+            let mut running = RUNNING.lock();
+            *running -= 1;
+            if *running == 0 {
+                global::reserve_from(usize::MAX);
+            }
+        }
+    }
+    let w = workers();
+    {
+        let mut running = RUNNING.lock();
+        if *running == 0 {
+            global::reserve_from(w.start);
+        }
+        *running += 1;
+    }
+    let _done = Done;
+    let outer = TEAM.replace(Some((w.start, w.end)));
+    let out = f();
+    TEAM.set(outer);
+    out
+}
+
 /// The physics threads cut into one team per NUMA node, in participant order.
 pub(super) fn teams() -> &'static [Team] {
     static TEAMS: OnceLock<Vec<Team>> = OnceLock::new();
@@ -33,20 +70,22 @@ pub(super) fn teams() -> &'static [Team] {
 
 #[cfg(not(test))]
 fn find_teams() -> Vec<Team> {
-    global::node_teams(threads())
+    global::node_teams(workers())
 }
 
 /// Note: tests cut the threads in two, on two nodes where the machine has them, so the team paths run anywhere.
 #[cfg(test)]
 fn find_teams() -> Vec<Team> {
-    let n = threads().max(2);
+    let w = workers();
+    let (start, end) = (w.start, w.end.max(w.start + 2));
+    let mid = (start + end) / 2;
     let nodes = numa::NumaTopology::detect().map_or(1, |t| t.num_nodes());
     let node = |i: u32| (nodes > 1).then_some(i);
     let team = |i: u32, threads: Range<usize>| Team {
         node: node(i),
         threads,
     };
-    vec![team(0, 0..n / 2), team(1, n / 2..n)]
+    vec![team(0, start..mid), team(1, mid..end)]
 }
 
 thread_local! {

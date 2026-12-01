@@ -55,23 +55,55 @@ the shape sizes. They come back as a local pose when the entity has a parent.
 
 The backend steps at a fixed `STEP` of 1/30 s, in a background task on the
 engine's pool, so a frame never waits for it. Each frame adds its `dt` to
-the time owed, up to 4 steps. Once the last job is done, the frame writes
-back that job's newest step. It then starts a job that makes the body
-changes queued since and takes the steps owed. While a job runs, frames go
-on and the time owed adds up.
+the time owed, up to one step. Once the last job is done and a step is
+owed, the frame starts a job that makes the body changes queued since and
+takes one step. While a job runs, frames go on.
 
-While one step takes longer than the time it covers, catching up can never
-succeed, so each job takes one step and the world runs in slow motion. The
-frame rate no longer drops with it. Before the background job, an
-80,000-body pile ran all 4 steps every frame, at 3 fps on rapier and 7 fps
-on `avbd`.
+A job never takes more than one step, and time owed past one step is dropped.
+So when a step takes longer than the time it covers, the world runs in slow
+motion instead of falling behind, and the frame rate doesn't drop with it.
+Letting a job catch up on up to 4 steps could make the step count swing
+between 1 and 4, so results would come at uneven times. That was one suspect
+for a stutter seen in the game, not a measured cause. Before the background
+job, an 80,000-body pile ran all 4 steps every frame, at 3 fps on rapier and 7
+fps on `avbd`.
 
-Poses are the newest finished step's, with no interpolation, so motion
-moves in steps when the frame rate is above the physics rate. A body
-removed while a job runs has its pose in that job's results dropped,
-because its slot may already hold another entity. The job shares the pool
-with the frame, so the workers each `avbd` team gets depend on what the
-frame is using at the time.
+The job and the frame split the pool while a step runs. Physics recruits only
+from the top 7/8 of its threads, and every other dispatch recruits only below
+them. Between steps the frame gets the whole pool, so a scene without physics
+is untouched. Before the split, the frame's transform staging recruited every
+idle worker about 800 times a second. With 1M boxes in 1,000 piles on a
+128-thread pool, a step took 400 to 550 ms in the game against 200 ms in the
+bench, and staging took 288 µs a frame with spikes to 27 ms. With the split, a
+step takes 200 to 290 ms, staging takes about 90 µs with spikes under 9 ms,
+and the frame rate goes from about 760 to 790. A 256-thread pool now matches
+the 128-thread one, where it used to take 400 to 850 ms a step. The frame can
+no longer wake the SMT siblings during a step, so they park instead of
+spinning on physics' cores.
+
+Frame shares of 1/16 and 1/4 of the threads both did worse. At 1/16, staging
+took 122 µs, and at 1/4 the step took about 235 ms. The bench builds its teams
+the same way, so it measures physics without the frame's share. That made a
+1M-body step about 230 ms there, against 200 ms with every thread.
+
+Each frame writes every moving body's pose blended between its last two
+finished steps, by the time since the newest came. They blend over the time
+the steps cover, or over the time the job took when that was longer, so slow
+motion stays smooth too. That shows each body one job late. A body that drops
+out of the results, because it fell asleep, is written where it was headed and
+then left alone. Once the blend reaches the newest poses, frames stop writing
+until the next results come. `ENGINE_PHYSICS_INTERPOLATE=0` writes each
+finished step once instead, as it comes, so motion moves in steps when the
+frame rate is above the physics rate. It was the default while a stutter was
+traced, and the stutter turned out to be the pool sharing described above.
+
+A body changed or removed while its results blend gets no more writes from
+them, because its slot may already hold another entity. Its next results
+start it from their own pose, so a new body in a reused slot doesn't blend
+in from the old one. A body removed while a job runs has its pose in that
+job's results dropped. The job shares the pool with the frame, so the
+workers each `avbd` team gets depend on what the frame is using at the
+time.
 
 ## Comparing backends
 
@@ -207,7 +239,8 @@ every pile size. The pool's default grain of 256 was too coarse to steal
 from, so a thread steals 8 constraints, 64 bodies or 16 leaves at a time.
 
 `ENGINE_PHYSICS_THREADS` caps the recruits. It defaults to one thread per
-core, so 64 on this machine. The table below was measured before the pool
+core, so 64 on this machine. The lowest 1/8 of them is left to the frame (see
+Time). The table below was measured before the pool
 pinned its threads, when a core's second thread made every pile slower. In
 the bench on one node, the settled pile takes this long:
 

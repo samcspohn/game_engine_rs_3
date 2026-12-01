@@ -21,6 +21,7 @@ impl ThreadPool
   pub fn slot(&self) -> usize
   pub fn work_stealing(&self) -> bool
   pub fn background_cap(&self) -> usize
+  pub fn reserve_from(&self, from: usize)
   pub fn idle_workers(&self) -> usize
   pub fn parallel_for<F>(&self, range: Range<usize>, body: F) where F: Fn(Range<usize>) + Sync + Send,
   pub fn parallel_for_split<F>(&self, range: Range<usize>, split: Split, body: F) where F: Fn(Range<usize>) + Sync + Send,
