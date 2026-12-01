@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use glam::{Mat3, Mat3A, Quat, Vec3, Vec3A};
 
 use super::contacts::Contacts;
-use super::{Body, Contact, Laps, SLOP};
+use super::{Body, Contact, Laps, SLOP, prefetch};
 use crate::backend::BodyKind;
 use crate::par::{self, Placed, Shared};
 
@@ -33,16 +33,6 @@ const CARRY_GAP: f32 = 2.0 * SLOP;
 /// How many bodies ahead a color's loop starts loading constraints.
 /// Note: a body's constraints are scattered, and waiting on them was a fifth of its step.
 const AHEAD: usize = 2;
-
-/// Starts loading `v` into cache.
-fn prefetch<T>(v: &T) {
-    #[cfg(target_arch = "x86_64")]
-    for line in (0..size_of::<T>()).step_by(64) {
-        let at = (v as *const T as *const i8).wrapping_add(line);
-        // SAFETY: a prefetch never faults.
-        unsafe { std::arch::x86_64::_mm_prefetch(at, std::arch::x86_64::_MM_HINT_T0) };
-    }
-}
 
 /// Motion since the step began, with the turn as a rotation vector.
 #[derive(Clone, Copy, Default)]

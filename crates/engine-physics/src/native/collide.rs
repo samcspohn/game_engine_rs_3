@@ -407,20 +407,25 @@ fn reach(u: &Axes, h: Vec3, n: Vec3) -> f32 {
 }
 
 /// Separating axis test over the 15 axes, then a face clip or an edge pair.
+/// Note: the axes are tested in A's frame from one relative rotation, as in Gottschalk's OBB test.
 fn boxes(a: &Placed, ha: Vec3, b: &Placed, hb: Vec3, speculative: f32) -> Manifold {
     let (ua, ub) = (axes(a.rotation), axes(b.rotation));
-    let d = b.center - a.center;
+    let r: [Vec3; 3] = ua.map(|u| Vec3::new(u.dot(ub[0]), u.dot(ub[1]), u.dot(ub[2])));
+    let abs = r.map(Vec3::abs);
+    let t = Vec3::from_array(ua.map(|u| u.dot(b.center - a.center)));
+    let column = |j: usize| Vec3::new(r[0][j], r[1][j], r[2][j]);
+    let abs_column = |j: usize| Vec3::new(abs[0][j], abs[1][j], abs[2][j]);
     let mut fa = (f32::MIN, 0);
     let mut fb = (f32::MIN, 0);
     for i in 0..3 {
-        let s = d.dot(ua[i]).abs() - ha[i] - reach(&ub, hb, ua[i]);
+        let s = t[i].abs() - ha[i] - hb.dot(abs[i]);
         if s > speculative {
             return Manifold::default();
         }
         if s > fa.0 {
             fa = (s, i);
         }
-        let s = d.dot(ub[i]).abs() - hb[i] - reach(&ua, ha, ub[i]);
+        let s = t.dot(column(i)).abs() - hb[i] - ha.dot(abs_column(i));
         if s > speculative {
             return Manifold::default();
         }
@@ -428,21 +433,25 @@ fn boxes(a: &Placed, ha: Vec3, b: &Placed, hb: Vec3, speculative: f32) -> Manifo
             fb = (s, i);
         }
     }
-    let mut edge = (f32::MIN, 0, 0, Vec3::ZERO);
+    let mut edge = (f32::MIN, 0, 0);
     for i in 0..3 {
+        let (i1, i2) = ((i + 1) % 3, (i + 2) % 3);
         for j in 0..3 {
-            let n = ua[i].cross(ub[j]);
-            let len = n.length();
+            let (j1, j2) = ((j + 1) % 3, (j + 2) % 3);
+            // Note: not from 1 - r², which cancels to noise when the edges are near parallel.
+            let len = (r[i1][j] * r[i1][j] + r[i2][j] * r[i2][j]).sqrt();
             if len < 1e-5 {
                 continue;
             }
-            let n = n / len;
-            let s = d.dot(n).abs() - reach(&ua, ha, n) - reach(&ub, hb, n);
+            let along = (t[i2] * r[i1][j] - t[i1] * r[i2][j]).abs();
+            let reach_a = ha[i1] * abs[i2][j] + ha[i2] * abs[i1][j];
+            let reach_b = hb[j1] * abs[i][j2] + hb[j2] * abs[i][j1];
+            let s = (along - reach_a - reach_b) / len;
             if s > speculative {
                 return Manifold::default();
             }
             if s > edge.0 {
-                edge = (s, i, j, n);
+                edge = (s, i, j);
             }
         }
     }
@@ -450,7 +459,8 @@ fn boxes(a: &Placed, ha: Vec3, b: &Placed, hb: Vec3, speculative: f32) -> Manifo
     let b_face = fb.0 > 0.98 * fa.0 + 0.5 * SLOP;
     let face = if b_face { fb.0 } else { fa.0 };
     if edge.0 > 0.9 * face + 0.5 * SLOP {
-        let (_, i, j, n) = edge;
+        let (_, i, j) = edge;
+        let n = ua[i].cross(ub[j]).normalize();
         return box_edges(a, &ua, ha, i, b, &ub, hb, j, n);
     }
     if b_face {
@@ -627,6 +637,19 @@ mod tests {
         for &(at, s) in m.points() {
             assert!((s + 0.01).abs() < 1e-4, "separation {s}");
             assert!((at.y - 0.995).abs() < 1e-4);
+        }
+    }
+
+    #[test]
+    fn turned_boxes_resting_on_each_other_touch_at_four_corners() {
+        for k in 0..200 {
+            let axis = Vec3::new(1.0, 2.0 + k as f32 * 0.01, 3.0).normalize();
+            let turn = Quat::from_axis_angle(axis, 0.1 + k as f32 * 0.03);
+            let ground = cube(Vec3::ZERO, turn, 0.5);
+            let top = cube(turn * Vec3::new(0.0, 0.99, 0.0), turn, 0.5);
+            let m = collide(&ground, &top, 0.02);
+            assert_eq!(m.count, 4, "turn {k}");
+            assert!((m.normal - turn * Vec3::Y).length() < 1e-3, "turn {k}");
         }
     }
 

@@ -23,6 +23,8 @@
 - physics: `avbd` ignores restitution, so nothing bounces
 - physics: `avbd` doesn't pin sticking contact points, the paper's static friction aid
 - physics: the resting trees rebuild whole on most new sleepers while the big tree is small, 47 times in the 1M bench's first 100 steps, each scanning every body
+- physics: try walking each leaf of a pair-search group from the lowest node that holds all the group's hits, instead of checking the group's hit list
+- physics: try walking each pair-search hit up while both children of its parent are hits too, so a group's hits form a few dense subtrees to walk instead of one list
 - physics: only `avbd`'s solve buffers sit on their team's node. Trees, pairs, coloring and sleep still use main's memory
 
 ## Put off

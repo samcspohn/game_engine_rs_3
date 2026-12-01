@@ -2,7 +2,7 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use glam::Vec3;
+use glam::{Vec3, Vec4};
 
 use crate::par::{self, Shared};
 
@@ -27,19 +27,46 @@ impl Aabb {
         }
     }
 
-    fn union(self, o: Self) -> Self {
+    pub fn union(self, o: Self) -> Self {
         Self {
             min: self.min.min(o.min),
             max: self.max.max(o.max),
         }
     }
 
-    fn overlaps(&self, o: &Self) -> bool {
+    pub fn overlaps(&self, o: &Self) -> bool {
         self.min.cmple(o.max).all() && o.min.cmple(self.max).all()
     }
 
     fn center(&self) -> Vec3 {
         (self.min + self.max) * 0.5
+    }
+}
+
+/// Up to four boxes, laid out so one box is checked against all of them at once.
+pub(super) struct Four {
+    min: [Vec4; 3],
+    max: [Vec4; 3],
+}
+
+impl Four {
+    /// Note: a missing box is empty, so nothing overlaps it.
+    pub fn new(boxes: impl Iterator<Item = Aabb>) -> Self {
+        let (mut min, mut max) = ([Vec4::INFINITY; 3], [Vec4::NEG_INFINITY; 3]);
+        for (k, b) in boxes.take(4).enumerate() {
+            for a in 0..3 {
+                (min[a][k], max[a][k]) = (b.min[a], b.max[a]);
+            }
+        }
+        Self { min, max }
+    }
+
+    /// Bit `k` is set when box `k` overlaps `b`.
+    pub fn hits(&self, b: &Aabb) -> u32 {
+        let lanes = (0..3).map(|a| {
+            self.min[a].cmple(Vec4::splat(b.max[a])) & Vec4::splat(b.min[a]).cmple(self.max[a])
+        });
+        lanes.reduce(|x, y| x & y).unwrap().bitmask()
     }
 }
 
@@ -154,7 +181,7 @@ impl Bvh {
         &self.items
     }
 
-    pub fn query(&self, aabb: &Aabb, mut f: impl FnMut(u32)) {
+    pub fn query(&self, aabb: &Aabb, mut f: impl FnMut(&Aabb, u32)) {
         if self.nodes.is_empty() {
             return;
         }
@@ -171,7 +198,7 @@ impl Bvh {
                 let range = n.first as usize..(n.first + n.count) as usize;
                 for (b, id) in &self.items[range] {
                     if b.overlaps(aabb) {
-                        f(*id);
+                        f(b, *id);
                     }
                 }
             } else {
@@ -184,7 +211,7 @@ impl Bvh {
 
     /// `query` over only the items after position `at` in tree order, so a tree queried
     /// against itself finds each pair once. A subtree holding only earlier items is skipped.
-    pub fn query_after(&self, at: usize, aabb: &Aabb, mut f: impl FnMut(u32)) {
+    pub fn query_after(&self, at: usize, aabb: &Aabb, mut f: impl FnMut(&Aabb, u32)) {
         if self.nodes.is_empty() {
             return;
         }
@@ -206,7 +233,7 @@ impl Bvh {
                 let range = (lo as usize).max(at + 1)..(lo + n) as usize;
                 for (b, id) in &self.items[range] {
                     if b.overlaps(aabb) {
-                        f(*id);
+                        f(b, *id);
                     }
                 }
             } else {
@@ -444,7 +471,7 @@ mod tests {
         for _ in 0..200 {
             let probe = Aabb::around(point(), Vec3::splat(3.0));
             let mut found = Vec::new();
-            tree.query(&probe, |i| found.push(i));
+            tree.query(&probe, |_, i| found.push(i));
             found.sort();
             let want: Vec<u32> = items
                 .iter()

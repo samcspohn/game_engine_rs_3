@@ -127,7 +127,7 @@ default pool at a 1/24 step, in ms per step:
 
 | Phase | `avbd` | `native` |
 |---|---|---|
-| contacts | 38 (awake tree 6.3, resting trees 5.5, pair search 24.2, sleepers hit 1.9) | 44.2 |
+| contacts | 34 (awake tree 5.9, resting trees 6.1, pair search 19.7, sleepers hit 1.8) | 44.2 |
 | solve | 152 (prepare 38, color 14, bodies 74, team edge 5.3, dual 3.9, finish 10.2) | 314.9 |
 | sleep | 8.2 | 9.8 |
 | moved, awake list, tree order, warm cache | 7.4 | 7.8 |
@@ -499,6 +499,46 @@ A tree's build at 1M boxes took 14 ms with its leaf boxes, and now takes
   room for 2n − 1 nodes and leaves the rest unused. An internal node keeps
   its left child's item count, so a query over later items still skips the
   earlier ones.
+
+### The pair search
+
+At 1M boxes the search went from 24.7 to 19.7 ms a step and finds the same
+2.67M contacts.
+
+- **One walk per 4 leaves.** Both trees are walked once for each 4
+  neighbouring leaves in tree order, with their combined box. That halved
+  the walking, from 1.16 to 0.57 thread-seconds a step, but each leaf then
+  checked 11.5M found boxes instead of 4.9M. It saved 0.8 ms, and 8 leaves
+  was no better.
+- **Four boxes at once.** The 4 leaves' boxes sit in SIMD lanes, so each
+  found box is checked against all of them in one go, 1.9 ms.
+- **Prefetching.** After that check the group knows every pair it will
+  test, so it starts loading their bodies and its leaves' warm runs first.
+  The misses then overlap instead of coming one by one, 1.3 ms.
+- **Box against box** takes all 15 axes from one rotation of B into A's
+  frame, as in Gottschalk's OBB test, rather than 9 cross products and
+  square roots, 0.9 ms.
+  - An edge axis's length has to come from the other two entries of its
+    column. `sqrt(1 − r²)` cancels to about 3e-4 for near-parallel edges,
+    so that axis wasn't skipped, and its separation was noise. Stacked boxes
+    lost contact and no pile ever slept. A test turns a stack of two boxes
+    200 ways to catch this.
+- **What's left** in a contact, in thread-ms at step 60: the exact test
+  about 1,040, finding the two bodies 430, the warm-start lookup 420, and
+  building the contact about 500. Finding each leaf's warm run once rather
+  than once per pair saved nothing, because the run was already cached.
+- **Reusing last step's contact didn't pay.** A contact kept B's pose in
+  A's frame from its last test, and while B's farthest point stayed within
+  a tolerance of that pose, its points were carried along instead of
+  testing the shapes again.
+  - At 1 mm it fired on 0–15% of contacts while the 100k piles fell, and on
+    55–60% once they settled. By then few bodies are awake and they sleep
+    within 0.5 s anyway.
+  - Finding last step's contact before the test, for every candidate,
+    cost 1.5 ms at 1M with reuse switched off. At 1 mm the search over 400
+    steps was no faster than without it.
+  - At 2.5 mm the piles settled differently, and the search grew to 40 ms
+    by step 300.
 
 ### Contacts in each thread's buffer
 

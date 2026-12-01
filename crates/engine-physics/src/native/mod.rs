@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 use glam::{Quat, Vec3};
 
 use crate::backend::{BodyDesc, BodyKind, PhysicsBackend};
-use bvh::{Aabb, Bvh};
+use bvh::{Aabb, Bvh, Four};
 use collide::Placed;
 use contacts::Contacts;
 use shape::Collider;
@@ -31,6 +31,9 @@ const AIMED: u32 = 1 << 31;
 const SLOP: f32 = 0.005;
 /// Contacts are made this far apart, so a body stops at a surface instead of passing into it.
 const SPECULATIVE: f32 = 4.0 * SLOP;
+/// How many neighbouring leaves in tree order share one walk of the trees in the pair search.
+/// Note: it matches the four lanes of `Four`.
+const GROUP: usize = 4;
 /// In m/s, counting the speed of a body's far edge from its spin.
 const SLEEP_SPEED: f32 = 0.05;
 /// How far a resting body may creep or turn from where it came to rest, counting its far edge.
@@ -363,11 +366,11 @@ struct Resting {
 }
 
 impl Resting {
-    fn query(&self, bodies: &[Body], aabb: &Aabb, mut f: impl FnMut(u32)) {
+    fn query(&self, bodies: &[Body], aabb: &Aabb, mut f: impl FnMut(&Aabb, u32)) {
         for (tree, holds) in self.trees.iter().zip([BIG, SMALL]) {
-            tree.query(aabb, |o| {
+            tree.query(aabb, |b, o| {
                 if bodies[unleaf(o).0].resting_in == holds {
-                    f(o)
+                    f(b, o)
                 }
             });
         }
@@ -383,6 +386,16 @@ fn resting_leaves(b: &Body, i: usize) -> impl Iterator<Item = (Aabb, u32)> + '_ 
             leaf(i, s),
         )
     })
+}
+
+/// Starts loading `v` into cache.
+fn prefetch<T>(v: &T) {
+    #[cfg(target_arch = "x86_64")]
+    for line in (0..size_of::<T>()).step_by(64) {
+        let at = (v as *const T as *const i8).wrapping_add(line);
+        // SAFETY: a prefetch never faults.
+        unsafe { std::arch::x86_64::_mm_prefetch(at, std::arch::x86_64::_MM_HINT_T0) };
+    }
 }
 
 fn leaf(body: usize, sub: usize) -> u32 {
@@ -501,7 +514,7 @@ impl Native {
         for aabb in self.disturbed.drain(..) {
             let grown = aabb.grow(SPECULATIVE);
             self.rest
-                .query(&self.bodies, &grown, |id| hit.push(unleaf(id).0));
+                .query(&self.bodies, &grown, |_, id| hit.push(unleaf(id).0));
         }
         for i in hit {
             self.wake(i);
@@ -546,13 +559,40 @@ impl Native {
         let this = &*self;
         let leaves = this.awake_tree.items();
         contacts.search(leaves.len(), par::LEAVES, |r, out| {
-            let mut near = Vec::new();
-            for at in r {
-                let (aabb, id) = leaves[at];
+            let (mut near, mut touching) = (Vec::new(), <[Vec<u32>; GROUP]>::default());
+            let groups = r.clone().step_by(GROUP).map(|s| s..(s + GROUP).min(r.end));
+            for g in groups {
+                let group = &leaves[g.clone()];
+                let around = group.iter().fold(group[0].0, |a, (b, _)| a.union(*b));
                 near.clear();
-                this.awake_tree.query_after(at, &aabb, |o| near.push(o));
-                this.rest.query(&this.bodies, &aabb, |o| near.push(o));
-                out.extend(near.iter().filter_map(|&o| this.contact(id, o, dt)));
+                this.awake_tree
+                    .query_after(g.end - 1, &around, |b, o| near.push((*b, o)));
+                this.rest
+                    .query(&this.bodies, &around, |b, o| near.push((*b, o)));
+                let four = Four::new(group.iter().map(|(b, _)| *b));
+                touching.iter_mut().for_each(Vec::clear);
+                // Note: a leaf of the group pairs only with the group's leaves after it.
+                let later = group
+                    .iter()
+                    .enumerate()
+                    .map(|(j, &(b, o))| (b, o, (1 << j) - 1));
+                for (b, o, lanes) in later.chain(near.iter().map(|&(b, o)| (b, o, 0xf))) {
+                    let mut hits = four.hits(&b) & lanes;
+                    while hits != 0 {
+                        touching[hits.trailing_zeros() as usize].push(o);
+                        hits &= hits - 1;
+                    }
+                }
+                // Note: the bodies and warm runs are loaded together, so their cache misses overlap.
+                for &o in touching.iter().flatten() {
+                    prefetch(&this.bodies[unleaf(o).0]);
+                }
+                for (_, id) in group {
+                    this.warm.runs.get(*id as usize).map(prefetch);
+                }
+                for ((_, id), found) in group.iter().zip(&touching) {
+                    out.extend(found.iter().filter_map(|&o| this.contact(*id, o, dt)));
+                }
             }
         });
         self.laps.lap("pair search");

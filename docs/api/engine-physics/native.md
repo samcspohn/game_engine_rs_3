@@ -18,11 +18,16 @@ impl Cut
 impl Aabb
   pub fn around(center: Vec3, half: Vec3) -> Self
   pub fn grow(self, by: f32) -> Self
+  pub fn union(self, o: Self) -> Self
+  pub fn overlaps(&self, o: &Self) -> bool
+impl Four
+  pub fn new(boxes: impl Iterator<Item = Aabb>) -> Self
+  pub fn hits(&self, b: &Aabb) -> u32
 impl Bvh
   pub fn build(&mut self, fill: impl FnOnce(&mut Vec<Item>))
   pub fn items(&self) -> &[Item]
-  pub fn query(&self, aabb: &Aabb, mut f: impl FnMut(u32))
-  pub fn query_after(&self, at: usize, aabb: &Aabb, mut f: impl FnMut(u32))
+  pub fn query(&self, aabb: &Aabb, mut f: impl FnMut(&Aabb, u32))
+  pub fn query_after(&self, at: usize, aabb: &Aabb, mut f: impl FnMut(&Aabb, u32))
 ```
 
 ### crates/engine-physics/src/native/collide.rs
