@@ -4,7 +4,7 @@ use std::cell::Cell;
 use std::marker::PhantomData;
 use std::ops::Range;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 pub(super) use engine_core::util::parallel::global::Team;
 use engine_core::util::parallel::{Split, global};
@@ -150,10 +150,7 @@ pub(super) const LEAVES: Work = Work {
 /// Runs `f` over `0..n` on the engine's pool, with one contiguous share per thread.
 /// Note: a loop of one thread's worth runs on the calling thread, so small scenes skip the dispatch.
 pub(super) fn split(n: usize, work: Work, f: impl Fn(Range<usize>) + Sync + Send) {
-    let (workers, cap) = match TEAM.get() {
-        Some((start, end)) => (start..end, end - start),
-        None => (0..usize::MAX, threads()),
-    };
+    let (workers, cap) = recruits();
     let threads = cap.min(n.div_ceil(work.per_thread.max(1)));
     if threads <= 1 {
         if n > 0 {
@@ -167,6 +164,82 @@ pub(super) fn split(n: usize, work: Work, f: impl Fn(Range<usize>) + Sync + Send
         workers,
     };
     global::parallel_for_split(0..n, split, f);
+}
+
+/// The participants a dispatch may recruit, and how many of them.
+fn recruits() -> (Range<usize>, usize) {
+    match TEAM.get() {
+        Some((start, end)) => (start..end, end - start),
+        None => (0..usize::MAX, threads()),
+    }
+}
+
+/// The most blocks a thread's share of a phase is cut into, so threads that finish early can take some.
+/// Note: a block is at least `Work::grain` items.
+const BLOCKS: usize = 32;
+
+/// Runs `f(p, r)` over `0..sizes[p]` for each phase `p` in order, all in one dispatch.
+/// A phase starts once the one before has finished, so it sees that phase's writes.
+/// Thread `s` takes share `s` of every phase, so it touches the same items each pass.
+pub(super) fn split_phases(
+    sizes: &[usize],
+    work: Work,
+    f: impl Fn(usize, Range<usize>) + Sync + Send,
+) {
+    let (workers, cap) = recruits();
+    let most = sizes.iter().copied().max().unwrap_or(0);
+    let shares = cap.min(most.div_ceil(work.per_thread.max(1)));
+    if shares <= 1 {
+        for (p, &n) in sizes.iter().enumerate().filter(|(_, n)| **n > 0) {
+            f(p, 0..n);
+        }
+        return;
+    }
+    let ks: Vec<usize> = sizes
+        .iter()
+        .map(|n| (n / (shares * work.grain.max(1))).clamp(1, BLOCKS))
+        .collect();
+    let first: Vec<usize> = ks
+        .iter()
+        .scan(0, |at, k| {
+            let f = *at;
+            *at += k * shares;
+            Some(f)
+        })
+        .collect();
+    let started: Vec<AtomicBool> = (0..ks.iter().sum::<usize>() * shares)
+        .map(|_| AtomicBool::new(false))
+        .collect();
+    let left: Vec<AtomicUsize> = ks.iter().map(|k| AtomicUsize::new(k * shares)).collect();
+    let run = |p: usize, b: usize| {
+        let flag = &started[first[p] + b];
+        if !flag.load(Ordering::Relaxed) && !flag.swap(true, Ordering::Relaxed) {
+            let blocks = ks[p] * shares;
+            f(p, sizes[p] * b / blocks..sizes[p] * (b + 1) / blocks);
+            left[p].fetch_sub(1, Ordering::Release);
+        }
+    };
+    // Note: a thread takes others' blocks from the back, and their owners work from the front.
+    let phase = |p: usize, s: usize| {
+        let k = ks[p];
+        (s * k..(s + 1) * k).for_each(|b| run(p, b));
+        (1..shares)
+            .flat_map(|v| ((s + v) % shares * k..((s + v) % shares + 1) * k).rev())
+            .for_each(|b| run(p, b));
+        while left[p].load(Ordering::Acquire) > 0 {
+            std::hint::spin_loop();
+        }
+    };
+    let split = Split {
+        grain: 1,
+        threads: shares,
+        workers,
+    };
+    global::parallel_for_split(0..shares, split, |r| {
+        for s in r {
+            (0..sizes.len()).for_each(|p| phase(p, s));
+        }
+    });
 }
 
 /// Joins what each call of `f` returns, in the same order a single thread would.

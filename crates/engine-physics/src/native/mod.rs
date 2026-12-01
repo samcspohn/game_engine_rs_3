@@ -459,11 +459,12 @@ impl Native {
             self.build_rest();
         } else if rest.grown {
             let (bodies, recent) = (&self.bodies, &rest.recent);
-            let items = par::collect(recent.len(), par::BODIES, |r| {
-                let at = recent[r].iter().map(|&i| i as usize);
-                at.flat_map(|i| resting_leaves(&bodies[i], i)).collect()
+            rest.trees[1].build(|items| {
+                par::collect_into(items, recent.len(), par::BODIES, |r| {
+                    let at = recent[r].iter().map(|&i| i as usize);
+                    at.flat_map(|i| resting_leaves(&bodies[i], i)).collect()
+                })
             });
-            rest.trees[1].build(items);
             rest.grown = false;
         }
     }
@@ -485,8 +486,8 @@ impl Native {
         });
         let rest = &mut self.rest;
         rest.big = self.bodies.iter().filter(|b| b.resting_in == BIG).count();
-        rest.trees[0].build(items);
-        rest.trees[1].build(Vec::new());
+        rest.trees[0].build(|v| *v = items);
+        rest.trees[1].build(Vec::clear);
         rest.recent.clear();
         (rest.stale, rest.full, rest.grown) = (0, false, false);
     }
@@ -522,22 +523,25 @@ impl Native {
 
     fn find_contacts(&mut self, awake: &[u32], dt: f32) -> (Contacts, Vec<usize>) {
         let bodies = &self.bodies;
-        let items = par::collect(awake.len(), par::BODIES, |r| {
-            let mut out = Vec::new();
-            for &i in &awake[r] {
-                let b = &bodies[i as usize];
-                let grow = b.reach(dt) + 0.5 * SPECULATIVE;
-                for (s, c) in b.shapes.iter().enumerate() {
-                    out.push((
-                        c.aabb(b.position, b.rotation).grow(grow),
-                        leaf(i as usize, s),
-                    ));
+        self.awake_tree.build(|items| {
+            par::collect_into(items, awake.len(), par::BODIES, |r| {
+                let mut out = Vec::new();
+                for &i in &awake[r] {
+                    let b = &bodies[i as usize];
+                    let grow = b.reach(dt) + 0.5 * SPECULATIVE;
+                    for (s, c) in b.shapes.iter().enumerate() {
+                        out.push((
+                            c.aabb(b.position, b.rotation).grow(grow),
+                            leaf(i as usize, s),
+                        ));
+                    }
                 }
-            }
-            out
+                out
+            })
         });
-        self.awake_tree.build(items);
+        self.laps.lap("awake tree");
         self.update_rest();
+        self.laps.lap("resting trees");
         let mut contacts = std::mem::take(&mut self.contacts);
         let this = &*self;
         let leaves = this.awake_tree.items();
@@ -551,6 +555,7 @@ impl Native {
                 out.extend(near.iter().filter_map(|&o| this.contact(id, o, dt)));
             }
         });
+        self.laps.lap("pair search");
         let bodies = &self.bodies;
         let wake = par::collect(contacts.len(), par::BODIES, |r| {
             let ends = contacts
@@ -878,7 +883,7 @@ impl PhysicsBackend for Native {
         let (awake, targets) = self.awake_list(dt);
         self.laps.lap("awake list");
         let (mut contacts, wake) = self.find_contacts(&awake, dt);
-        self.laps.lap("contacts");
+        self.laps.lap("sleepers hit");
         let awake = self.tree_order(&awake);
         self.laps.lap("tree order");
         let (bodies, g) = (&mut self.bodies, crate::GRAVITY);

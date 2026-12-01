@@ -19,7 +19,7 @@ impl Aabb
   pub fn around(center: Vec3, half: Vec3) -> Self
   pub fn grow(self, by: f32) -> Self
 impl Bvh
-  pub fn build(&mut self, items: Vec<Item>)
+  pub fn build(&mut self, fill: impl FnOnce(&mut Vec<Item>))
   pub fn items(&self) -> &[Item]
   pub fn query(&self, aabb: &Aabb, mut f: impl FnMut(u32))
   pub fn query_after(&self, at: usize, aabb: &Aabb, mut f: impl FnMut(u32))

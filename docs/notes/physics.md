@@ -127,11 +127,11 @@ default pool at a 1/24 step, in ms per step:
 
 | Phase | `avbd` | `native` |
 |---|---|---|
-| contacts | 46.0 | 44.2 |
-| solve | 152 (prepare 38, color 14, bodies 79, team edge 6.7, dual 3.9, finish 10.2) | 314.9 |
+| contacts | 38 (awake tree 6.3, resting trees 5.5, pair search 24.2, sleepers hit 1.9) | 44.2 |
+| solve | 152 (prepare 38, color 14, bodies 74, team edge 5.3, dual 3.9, finish 10.2) | 314.9 |
 | sleep | 8.2 | 9.8 |
 | moved, awake list, tree order, warm cache | 7.4 | 7.8 |
-| step | 212 | 376.7 |
+| step | 207 | 376.7 |
 
 As piles settle, sleep grows to about 28 ms and the warm cache to 10 ms, from
 rebuilding the trees of resting bodies.
@@ -186,8 +186,8 @@ moved to 3D.
 - **Broadphase.** Two bounding volume trees. One holds the awake bodies and
   is rebuilt every step. The other holds fixed and sleeping bodies and is
   rebuilt only when that set changes. A settled scene costs nothing to
-  query. A big tree is first sorted along a Z-order curve, then split at the
-  middle, so its top levels take no pass over the boxes. The awake tree is
+  query. A tree is built bottom-up over its boxes sorted along a Z-order
+  curve, as in [Building the trees](#building-the-trees). The awake tree is
   queried against itself only for items after the one asking, so each pair
   is found once.
 - **Contacts.** Each shape pair has its own test. Box against box tries the
@@ -475,6 +475,31 @@ nearly all of them held a pass over every body on main.
 - **Placing `bodies` didn't help.** Moving each page of `bodies` and its
   colliders to the node of the team using it changed no phase measurably.
 
+### Building the trees
+
+A tree's build at 1M boxes took 14 ms with its leaf boxes, and now takes
+6.3 ms.
+
+- **Sort.** Box centers get a 30-bit Z-order key, which a radix sort orders
+  in three 10-bit passes. Eight bits took four passes and 1.7 ms, and 11 bits
+  took 1.75 ms, because 2048 buckets spread each chunk's writes too thin.
+- **Buffers kept.** Most of the old sort's 7 ms was fresh memory. Each build
+  allocated its keys, items and scratch, and freed last step's. On 128
+  threads the page faults and the flushes that freeing forces on every core
+  cost as much as the sort. The tree now keeps every buffer, and the sort
+  takes 1.4 ms.
+- **Bottom-up.** The sorted items are cut at the middle into parts of at most
+  2,048, and each part is bounded on one thread. The second thread to reach
+  a node above the parts bounds it and climbs on, and the first stops, as a
+  GPU build does. That took nodes from 1.75 to 0.4 ms.
+- **Splits.** Inside a part, a node splits where the highest bit of its keys
+  changes, as in Karras's radix tree, so splits follow space. Splitting at
+  the middle of the curve order built faster too, but its pair search took
+  28 ms against 24. A part's node count then depends on its keys, so it gets
+  room for 2n − 1 nodes and leaves the rest unused. An internal node keeps
+  its left child's item count, so a query over later items still skips the
+  earlier ones.
+
 ### Contacts in each thread's buffer
 
 Pairs used to spend 28 ms searching and 8.6 ms copying 1.9 million contacts
@@ -600,9 +625,19 @@ step per frame with 6 iterations and no substeps.
     contact frame before the outer products, since they are linear in each
     point's stiffness and arm. The math runs on `Vec3A`/`Mat3A`. That made
     85 ms into 78 ms.
-  - Each color's dispatch keeps about 40 of a team's threads busy. Colors of
-    a few hundred bodies cost about 150 µs each, and the team-edge pass is
-    mostly those. Both are left as is.
+  - The colors run in order, because a color reads what the one before
+    wrote. Running them side by side would race. So an iteration is one
+    dispatch per team, and its threads wait for each other between colors.
+    A dispatch per color kept only about 40 of a team's 49 or 63 threads
+    busy.
+  - A team mixes lone cores with cores whose second thread is busy too, so
+    its threads run at different speeds. Equal fixed shares made fast
+    threads wait 5.5 ms for every 14 ms of work, which was slower than
+    before at 84 ms. So each share is cut into up to 32 blocks. A thread
+    runs its own from the front, then takes the unstarted blocks of the
+    others from the back. That made bodies 79 ms and the team-edge pass
+    6.7 ms into 74 and 5.3 ms. A block's flag is read before it is
+    claimed, and claiming without that read cost the edge pass 1.5 ms.
 
 The paper's settings, with two changes found on a 20-box stack and a
 1,000-box pile:

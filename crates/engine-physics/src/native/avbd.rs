@@ -344,45 +344,51 @@ pub(super) fn solve(
             };
             let cs = &*constraints;
             let constraint = |end: u32| constraint(cs, end);
-            let solve_color = |list: &[u32], skip_edge: bool| {
-                par::split(list.len(), par::CONSTRAINTS, |s| {
-                    let list = &list[s];
-                    for (i, &k) in list.iter().enumerate() {
-                        if let Some(&ahead) = list.get(i + AHEAD) {
-                            for e in edges(ahead as usize) {
-                                prefetch(constraint(e.end));
-                            }
+            let solve = |list: &[u32], skip_edge: bool| {
+                for (i, &k) in list.iter().enumerate() {
+                    if let Some(&ahead) = list.get(i + AHEAD) {
+                        for e in edges(ahead as usize) {
+                            prefetch(constraint(e.end));
                         }
-                        if skip_edge && on_edge[k as usize] {
-                            continue;
-                        }
-                        let next = step_body(
-                            mover(k as usize),
-                            k,
-                            &read,
-                            &constraint,
-                            edges(k as usize),
-                            inv_h2,
-                        );
-                        let (t, j) = cut.at(k as usize);
-                        // SAFETY: no two bodies of one color touch, so no one else reads `k` now.
-                        unsafe { xs[t].write(j, next) };
                     }
+                    if skip_edge && on_edge[k as usize] {
+                        continue;
+                    }
+                    let next = step_body(
+                        mover(k as usize),
+                        k,
+                        &read,
+                        &constraint,
+                        edges(k as usize),
+                        inv_h2,
+                    );
+                    let (t, j) = cut.at(k as usize);
+                    // SAFETY: no two bodies of one color touch, so no one else reads `k` now.
+                    unsafe { xs[t].write(j, next) };
+                }
+            };
+            let solve_colors = |lists: &[&[u32]], skip_edge: bool| {
+                let sizes: Vec<usize> = lists.iter().map(|l| l.len()).collect();
+                par::split_phases(&sizes, par::CONSTRAINTS, |c, r| {
+                    solve(&lists[c][r], skip_edge)
                 });
             };
             // Note: a team's bodies away from its edge touch no other team's, so the teams run their colors apart.
             par::on_teams(|t| {
-                for r in &colors {
-                    let list = &order[r.clone()];
-                    let from = list.partition_point(|&k| (k as usize) < cut.0[t]);
-                    let to = list.partition_point(|&k| (k as usize) < cut.0[t + 1]);
-                    solve_color(&list[from..to], teams > 1);
-                }
+                let lists: Vec<&[u32]> = colors
+                    .iter()
+                    .map(|r| {
+                        let list = &order[r.clone()];
+                        let from = list.partition_point(|&k| (k as usize) < cut.0[t]);
+                        let to = list.partition_point(|&k| (k as usize) < cut.0[t + 1]);
+                        &list[from..to]
+                    })
+                    .collect();
+                solve_colors(&lists, teams > 1);
             });
             laps.lap("avbd bodies");
-            for list in &edge_colors {
-                solve_color(list, false);
-            }
+            let lists: Vec<&[u32]> = edge_colors.iter().map(Vec::as_slice).collect();
+            solve_colors(&lists, false);
             laps.lap("avbd team edge");
         }
         let read = |k: u32| {
