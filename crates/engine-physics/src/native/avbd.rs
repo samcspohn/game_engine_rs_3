@@ -8,7 +8,7 @@ use std::f32::consts::PI;
 use std::ops::Range;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use glam::{Mat3, Mat3A, Quat, Vec3, Vec3A};
+use glam::{Mat3, Mat3A, Quat, Vec2, Vec3, Vec3A};
 
 use super::contacts::Contacts;
 use super::{Body, Contact, Laps, SLOP, prefetch};
@@ -70,6 +70,13 @@ struct Point {
     k: Vec3,
 }
 
+/// Against the bodies turning about the two tangents, from zero at the start of the step.
+#[derive(Clone, Copy, Default)]
+struct Roll {
+    lambda: Vec2,
+    k: f32,
+}
+
 /// Note: the points come last, so a contact with few of them spans fewer cache lines.
 #[repr(C)]
 struct Constraint {
@@ -79,6 +86,8 @@ struct Constraint {
     contact: u32,
     friction: f32,
     count: usize,
+    rolling: f32,
+    roll: Roll,
     basis: [Vec3; 3],
     points: [Point; 4],
 }
@@ -98,6 +107,23 @@ impl Constraint {
             self.basis[1].into(),
             self.basis[2].into(),
         )
+    }
+
+    /// How far B has turned against A about each tangent.
+    fn turn(&self, a: Delta, b: Delta) -> Vec2 {
+        let d = b.r - a.r;
+        Vec2::new(d.dot(self.basis[1]), d.dot(self.basis[2]))
+    }
+
+    /// The torque against turn `e` under `normal` force, and whether it held without reaching its limit.
+    fn roll_force(&self, e: Vec2, normal: f32) -> (Vec2, bool) {
+        let f = self.roll.lambda + e * self.roll.k;
+        let (bound, len) = (self.rolling * normal, f.length());
+        match len <= bound {
+            true => (f, true),
+            false if len > 0.0 => (f * (bound / len), false),
+            false => (Vec2::ZERO, false),
+        }
     }
 
     /// The force at error `c`, and whether friction held without reaching its limit.
@@ -411,6 +437,9 @@ pub(super) fn solve(
                     p.tangent_impulse = c.basis[1] * q.lambda.y + c.basis[2] * q.lambda.z;
                     p.penalty = [q.k.x, q.k.y.max(q.k.z)];
                 }
+                contact.rolling_impulse =
+                    c.basis[1] * c.roll.lambda.x + c.basis[2] * c.roll.lambda.y;
+                contact.rolling_penalty = c.roll.k;
             }
         });
     });
@@ -452,12 +481,18 @@ fn prepare(c: &Contact, contact: u32, a: u32, b: u32, (pa, pb): (Vec3, Vec3)) ->
             k: Vec3::new(kn, kt, kt),
         };
     }
+    let roll = Roll {
+        lambda: Vec2::new(c.rolling_impulse.dot(t1), c.rolling_impulse.dot(t2)) * (ALPHA * GAMMA),
+        k: (GAMMA * c.rolling_penalty).clamp(K_MIN, K_MAX),
+    };
     Constraint {
         a,
         b,
         contact,
         basis: [n, t1, t2],
         friction: c.friction,
+        rolling: c.rolling,
+        roll,
         points,
         count: c.count,
     }
@@ -736,6 +771,12 @@ fn step_body<'a>(
         }
         g_lin += basis * fs * sign;
         g_ang += torque * sign;
+        if c.rolling > 0.0 {
+            let (f, _) = c.roll_force(c.turn(xa, xb), -fs.x);
+            let (t1, t2) = (dirs[1], dirs[2]);
+            ang += (outer(t1, t1) + outer(t2, t2)) * c.roll.k;
+            g_ang += (t1 * f.x + t2 * f.y) * sign;
+        }
     }
     let lin_inv = lin.inverse();
     let b = cross * lin_inv;
@@ -749,9 +790,11 @@ fn step_body<'a>(
 
 fn update_dual(c: &mut Constraint, read: &impl Fn(u32) -> Delta) {
     let (xa, xb) = (read(c.a), read(c.b));
+    let mut normal = 0.0;
     for i in 0..c.count {
         let err = c.error(&c.points[i], xa, xb);
         let (f, held) = c.force(&c.points[i], err);
+        normal -= f.x;
         let p = &mut c.points[i];
         p.lambda = f.into();
         if f.x < 0.0 {
@@ -760,6 +803,14 @@ fn update_dual(c: &mut Constraint, read: &impl Fn(u32) -> Delta) {
                 p.k.y = (p.k.y + BETA * err.y.abs()).min(K_MAX);
                 p.k.z = (p.k.z + BETA * err.z.abs()).min(K_MAX);
             }
+        }
+    }
+    if c.rolling > 0.0 {
+        let e = c.turn(xa, xb);
+        let (f, held) = c.roll_force(e, normal);
+        c.roll.lambda = f;
+        if normal > 0.0 && held {
+            c.roll.k = (c.roll.k + BETA * e.length()).min(K_MAX);
         }
     }
 }

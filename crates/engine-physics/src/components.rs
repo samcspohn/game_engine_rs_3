@@ -35,6 +35,8 @@ pub struct Surface {
     pub restitution: f32,
     #[export]
     pub density: f32,
+    #[export]
+    pub rolling_resistance: f32,
 }
 
 impl Default for Surface {
@@ -43,6 +45,7 @@ impl Default for Surface {
             friction: 0.5,
             restitution: 0.0,
             density: 1.0,
+            rolling_resistance: 0.05,
         }
     }
 }
@@ -113,6 +116,7 @@ fn desc(shape: Shape, s: &Surface) -> ShapeDesc {
         friction: s.friction,
         restitution: s.restitution,
         density: s.density,
+        rolling_resistance: s.rolling_resistance,
     }
 }
 

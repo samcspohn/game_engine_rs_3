@@ -35,6 +35,8 @@ const SPECULATIVE: f32 = 4.0 * SLOP;
 /// How many neighbouring leaves in tree order share one walk of the trees in the pair search.
 /// Note: it matches the four lanes of `Four`.
 const GROUP: usize = 4;
+/// How many times its largest leaf a group's box may be before each leaf walks the trees alone.
+const SPREAD: f32 = 8.0;
 /// In m/s, counting the speed of a body's far edge from its spin.
 const SLEEP_SPEED: f32 = 0.05;
 /// How far a resting body may creep or turn from where it came to rest, counting its far edge.
@@ -129,6 +131,21 @@ struct Contact {
     restitution: f32,
     points: [ContactPoint; 4],
     count: usize,
+    /// The most torque against rolling per unit of normal force.
+    rolling: f32,
+    /// The rolling rows' carried impulse, about the tangents, and `avbd`'s stiffness for them.
+    rolling_impulse: Vec3,
+    rolling_penalty: f32,
+}
+
+/// Whether leaves neighbouring in tree order are near enough to walk the trees as one box.
+fn compact(group: &[(Aabb, u32)]) -> bool {
+    let around = group.iter().fold(group[0].0, |a, (b, _)| a.union(*b));
+    let largest = group
+        .iter()
+        .map(|(b, _)| (b.max - b.min).max_element())
+        .fold(0.0, f32::max);
+    (around.max - around.min).max_element() <= SPREAD * largest
 }
 
 /// Two tree items that may touch, as bodies and shape indices in their contact's order.
@@ -172,12 +189,14 @@ struct Warm {
     tangent: [Vec3; 4],
     penalty: [[f32; 2]; 4],
     count: usize,
+    rolling: (Vec3, f32),
 }
 
 impl Warm {
     fn of(c: &Contact) -> Self {
         let mut w = Warm {
             count: c.count,
+            rolling: (c.rolling_impulse, c.rolling_penalty),
             ..Warm::default()
         };
         for (i, p) in c.points[..c.count].iter().enumerate() {
@@ -595,7 +614,18 @@ impl Native {
         contacts.search(leaves.len(), par::LEAVES, |r, out| {
             let (mut near, mut touching) = (Vec::new(), <[Vec<u32>; GROUP]>::default());
             let (mut pairs, mut boxes, mut sats) = (Vec::new(), Vec::new(), Vec::new());
-            let groups = r.clone().step_by(GROUP).map(|s| s..(s + GROUP).min(r.end));
+            let chunks = r.clone().step_by(GROUP).map(|s| s..(s + GROUP).min(r.end));
+            let groups = chunks.flat_map(|g| {
+                let split = !compact(&leaves[g.clone()]);
+                let n = if split { g.len() } else { 1 };
+                (0..n).map(move |k| {
+                    if split {
+                        g.start + k..g.start + k + 1
+                    } else {
+                        g.clone()
+                    }
+                })
+            });
             for g in groups {
                 let group = &leaves[g.clone()];
                 let around = group.iter().fold(group[0].0, |a, (b, _)| a.union(*b));
@@ -743,10 +773,16 @@ impl Native {
             restitution: 0.5 * (ca.restitution + cb.restitution),
             points: [ContactPoint::default(); 4],
             count: m.count,
+            rolling: ca.rolling.max(cb.rolling),
+            rolling_impulse: Vec3::ZERO,
+            rolling_penalty: 0.0,
         };
         let to_local = a.rotation.inverse();
         let near = (0.1 * a.extent).max(0.01).powi(2);
         let warm = self.warm.get(key, x, y);
+        if let Some(w) = warm {
+            (c.rolling_impulse, c.rolling_penalty) = w.rolling;
+        }
         for (p, &(position, separation)) in c.points.iter_mut().zip(m.points()) {
             let local = to_local * (position - a.position);
             *p = ContactPoint {
@@ -1078,6 +1114,7 @@ mod tests {
                 friction: 0.5,
                 restitution: 0.0,
                 density: 1.0,
+                rolling_resistance: 0.05,
             }],
         }
     }
@@ -1116,6 +1153,27 @@ mod tests {
     fn run(w: &mut Native, steps: u32) {
         for _ in 0..steps {
             w.step(crate::STEP);
+        }
+    }
+
+    #[test]
+    fn a_rolling_ball_slows_to_a_stop() {
+        let _lock = lock();
+        for (name, mut w) in solvers() {
+            ground(&mut w);
+            let ball = Shape::Ball { radius: 0.5 };
+            w.insert(
+                0,
+                &desc(BodyKind::Dynamic, Vec3::new(-10.0, 0.5, 0.0), ball),
+            );
+            let i = w.index_of(0).unwrap();
+            (w.bodies[i].velocity, w.bodies[i].spin) = (Vec3::X * 3.0, Vec3::NEG_Z * 6.0);
+            run(&mut w, 600);
+            let b = &w.bodies[w.index_of(0).unwrap()];
+            assert!(b.asleep(), "{name}: still rolling at {}", b.velocity);
+            // Note: 0.05 rolling resistance slows it at about 0.35 m/s², so it rolls about 13 m.
+            let x = b.position.x;
+            assert!(x > 0.0 && x < 6.0, "{name}: stopped at x = {x}");
         }
     }
 

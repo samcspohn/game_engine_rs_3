@@ -31,7 +31,7 @@
 mod dock_demo;
 mod ui_demo;
 
-use clap::Parser;
+use clap::{Parser, ValueEnum};
 use engine::{
     CameraComponent, Component, Export, MeshRenderer, OrbitController, Window, WorldHandle,
     glam::{Quat, Vec3},
@@ -74,6 +74,19 @@ struct Args {
     /// Splits the physics cubes into this many separate piles on a square grid.
     #[arg(long, default_value_t = 1)]
     piles: u32,
+
+    /// What the physics bodies are.
+    #[arg(long, value_enum, default_value_t = PhysicsShape::Box)]
+    physics_shape: PhysicsShape,
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum PhysicsShape {
+    Box,
+    Ball,
+    Capsule,
+    /// Boxes, balls and capsules in turn.
+    Mixed,
 }
 
 // ─── Scene construction ─────────────────────────────────────────────────────
@@ -81,6 +94,7 @@ struct Args {
 /// Mesh asset paths cycled round-robin across spawned entities, so a
 /// multi-shape stress run exercises several concurrent async loads and a
 /// multi-slot draw plan once they resolve.
+const CAPSULE_PATH: &str = "assets/capsule/capsule.obj";
 const SHAPE_PATHS: [&str; 3] = [
     "assets/cube/cube.obj",
     "assets/sphere/sphere.obj",
@@ -142,22 +156,34 @@ fn build_grid_scene(n: usize, static_scene: bool, root: &WorldHandle) {
     // root
 }
 
-fn build_physics_scene(n: u32, piles: u32, root: &WorldHandle) {
-    use engine::physics::{BoxCollider, RigidBody};
+/// The ground is walled in so balls cannot roll off it.
+fn build_physics_scene(n: u32, piles: u32, shape: PhysicsShape, root: &WorldHandle) {
+    use engine::physics::{BoxCollider, CapsuleCollider, RigidBody, SphereCollider};
     let per = n.div_ceil(piles);
     let side = (per as f32).cbrt().ceil() as u32;
     let grid = (piles as f32).sqrt().ceil() as u32;
     // Note: a pile spreads as it collapses, so piles sit two widths apart to stay separate.
     let gap = side as f32 * 3.0 * 2.0;
-    let ground = _Transform {
-        position: Vec3::new(0.0, -1.0, 0.0),
-        scale: Vec3::new((grid * side) as f32 * 4.0, 1.0, (grid * side) as f32 * 4.0),
-        .._Transform::default()
+    let reach = (grid * side) as f32 * 4.0;
+    let slab = |position: Vec3, scale: Vec3| {
+        let t = _Transform {
+            position,
+            scale,
+            .._Transform::default()
+        };
+        root.spawn(t, |mut e| {
+            e.add_component(MeshRenderer::new(SHAPE_PATHS[0]))
+                .add_component(BoxCollider::default());
+        });
     };
-    root.spawn(ground, |mut e| {
-        e.add_component(MeshRenderer::new(SHAPE_PATHS[0]))
-            .add_component(BoxCollider::default());
-    });
+    slab(Vec3::new(0.0, -1.0, 0.0), Vec3::new(reach, 1.0, reach));
+    for side in [Vec3::X, Vec3::NEG_X, Vec3::Z, Vec3::NEG_Z] {
+        let along = Vec3::splat(reach) - side.abs() * (reach - 1.0);
+        slab(
+            side * (reach + 1.0) + Vec3::Y * 2.0,
+            Vec3::new(along.x, 2.0, along.z),
+        );
+    }
     let distance = (grid * side) as f32 * 8.0;
     root.spawn(_Transform::default(), move |mut e| {
         let mut orbit = OrbitController::new();
@@ -179,10 +205,38 @@ fn build_physics_scene(n: u32, piles: u32, root: &WorldHandle) {
             scale: Vec3::splat(0.5),
             .._Transform::default()
         };
-        root.spawn(t, |mut e| {
-            e.add_component(MeshRenderer::new(SHAPE_PATHS[0]))
-                .add_component(RigidBody::default())
-                .add_component(BoxCollider::default());
+        let pick = match (shape, i % 3) {
+            (PhysicsShape::Box, _) | (PhysicsShape::Mixed, 0) => PhysicsShape::Box,
+            (PhysicsShape::Ball, _) | (PhysicsShape::Mixed, 1) => PhysicsShape::Ball,
+            _ => PhysicsShape::Capsule,
+        };
+        // Note: a ball isn't toppled by the tilt, so it is set off centre or the pile stands as columns.
+        // The capsule mesh is twice as long as it is wide, so it is scaled to a 0.35 radius.
+        let off_centre = Vec3::new((i as f32).sin(), 0.0, (i as f32).cos()) * 0.15;
+        let t = match pick {
+            PhysicsShape::Ball => _Transform {
+                position: t.position + off_centre,
+                ..t
+            },
+            PhysicsShape::Capsule => _Transform {
+                scale: Vec3::splat(0.7),
+                ..t
+            },
+            _ => t,
+        };
+        root.spawn(t, move |mut e| {
+            e.add_component(RigidBody::default());
+            match pick {
+                PhysicsShape::Ball => e
+                    .add_component(MeshRenderer::new(SHAPE_PATHS[1]))
+                    .add_component(SphereCollider::default()),
+                PhysicsShape::Capsule => e
+                    .add_component(MeshRenderer::new(CAPSULE_PATH))
+                    .add_component(CapsuleCollider::default()),
+                _ => e
+                    .add_component(MeshRenderer::new(SHAPE_PATHS[0]))
+                    .add_component(BoxCollider::default()),
+            };
         });
     }
 }
@@ -259,7 +313,9 @@ fn main() {
     // asked for — which is what makes the editor's play button and this
     // binary show the same thing.
     match args.shapes {
-        _ if let Some(n) = args.physics => build_physics_scene(n, args.piles, &root),
+        _ if let Some(n) = args.physics => {
+            build_physics_scene(n, args.piles, args.physics_shape, &root)
+        }
         1 => load_startup(&root),
         n => {
             build_grid_scene(n, args.static_scene, &root);

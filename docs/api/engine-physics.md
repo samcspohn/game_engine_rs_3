@@ -13,7 +13,7 @@ pub enum BodyKind
 pub enum Shape
   Cuboid {, Ball {, Capsule {
 pub struct ShapeDesc
-  pub shape: Shape, pub friction: f32, pub restitution: f32, pub density: f32
+  pub shape: Shape, pub friction: f32, pub restitution: f32, pub density: f32, pub rolling_resistance: f32
 pub struct BodyDesc
   pub kind: BodyKind, pub position: Vec3, pub rotation: Quat, pub linear_damping: f32, pub angular_damping: f32, pub shapes: Vec<ShapeDesc>
 pub trait PhysicsBackend: Send
@@ -33,7 +33,7 @@ pub struct RigidBody
   pub kinematic: bool, pub linear_damping: f32, pub angular_damping: f32
 impl Default for RigidBody
 pub struct Surface
-  pub friction: f32, pub restitution: f32, pub density: f32
+  pub friction: f32, pub restitution: f32, pub density: f32, pub rolling_resistance: f32
 impl Default for Surface
 pub struct BoxCollider
   pub half_extents: Vec3, pub surface: Surface

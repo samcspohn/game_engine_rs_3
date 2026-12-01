@@ -4,7 +4,7 @@
 
 use std::time::{Duration, Instant};
 
-use clap::Parser;
+use clap::{Parser, ValueEnum};
 use engine_core::util::numa;
 use engine_core::util::parallel::{BackendKind, global};
 use engine_physics::{BodyDesc, BodyKind, PhysicsBackend, STEP, Shape, ShapeDesc, backends};
@@ -22,10 +22,35 @@ struct Args {
     /// Only this backend. Every registered one by default.
     #[arg(long)]
     backend: Option<String>,
+    #[arg(long, value_enum, default_value_t = Bodies::Box)]
+    shape: Bodies,
 }
 
-fn body(kind: BodyKind, position: Vec3, half_extents: Vec3) -> BodyDesc {
-    let shape = Shape::Cuboid { half_extents };
+#[derive(Clone, Copy, ValueEnum)]
+enum Bodies {
+    Box,
+    Ball,
+    Capsule,
+    /// Boxes, balls and capsules in turn.
+    Mixed,
+}
+
+impl Bodies {
+    fn shape(self, i: u32) -> Shape {
+        match (self, i % 3) {
+            (Bodies::Box, _) | (Bodies::Mixed, 0) => Shape::Cuboid {
+                half_extents: Vec3::splat(0.5),
+            },
+            (Bodies::Ball, _) | (Bodies::Mixed, 1) => Shape::Ball { radius: 0.5 },
+            _ => Shape::Capsule {
+                half_height: 0.35,
+                radius: 0.35,
+            },
+        }
+    }
+}
+
+fn body(kind: BodyKind, position: Vec3, shape: Shape) -> BodyDesc {
     BodyDesc {
         kind,
         position,
@@ -37,19 +62,37 @@ fn body(kind: BodyKind, position: Vec3, half_extents: Vec3) -> BodyDesc {
             friction: 0.5,
             restitution: 0.0,
             density: 1.0,
+            rolling_resistance: 0.05,
         }],
     }
 }
 
-/// Cubes of boxes on a square grid, a little apart and slightly rotated so they do not land flat.
-fn build(b: &mut dyn PhysicsBackend, n: u32, piles: u32) {
+/// Cubes of bodies on a square grid, a little apart and slightly rotated so they do not land flat.
+/// The ground is walled in so balls cannot roll off it.
+fn build(b: &mut dyn PhysicsBackend, n: u32, piles: u32, bodies: Bodies) {
     let per = n.div_ceil(piles);
     let side = (per as f32).cbrt().ceil() as u32;
     let grid = (piles as f32).sqrt().ceil() as u32;
     // Note: a pile spreads as it collapses, so piles sit two widths apart to stay separate.
     let gap = side as f32 * 2.5 * 2.0;
-    let ground = Vec3::new((grid * side) as f32 * 4.0, 1.0, (grid * side) as f32 * 4.0);
-    b.insert(n, &body(BodyKind::Fixed, Vec3::new(0.0, -1.0, 0.0), ground));
+    let reach = (grid * side) as f32 * 4.0;
+    let slab =
+        |at: Vec3, half_extents: Vec3| body(BodyKind::Fixed, at, Shape::Cuboid { half_extents });
+    b.insert(
+        n,
+        &slab(Vec3::new(0.0, -1.0, 0.0), Vec3::new(reach, 1.0, reach)),
+    );
+    for (k, side) in [Vec3::X, Vec3::NEG_X, Vec3::Z, Vec3::NEG_Z]
+        .into_iter()
+        .enumerate()
+    {
+        let along = Vec3::splat(reach) - side.abs() * (reach - 1.0);
+        let at = side * (reach + 1.0) + Vec3::Y * 2.0;
+        b.insert(
+            n + 1 + k as u32,
+            &slab(at, Vec3::new(along.x, 2.0, along.z)),
+        );
+    }
     for i in 0..n {
         let (pile, j) = (i / per, i % per);
         let centre = |c: u32| (c as f32 - (grid - 1) as f32 * 0.5) * gap;
@@ -60,7 +103,11 @@ fn build(b: &mut dyn PhysicsBackend, n: u32, piles: u32) {
             2.0 + y as f32 * 2.5,
             centre(pile / grid) + at(z),
         );
-        let mut desc = body(BodyKind::Dynamic, position, Vec3::splat(0.5));
+        let shape = bodies.shape(i);
+        // Note: a ball isn't toppled by the tilt, so it is set off centre or the pile stands as columns.
+        let off_centre = Vec3::new((i as f32).sin(), 0.0, (i as f32).cos()) * 0.15;
+        let position = position + off_centre * f32::from(matches!(shape, Shape::Ball { .. }));
+        let mut desc = body(BodyKind::Dynamic, position, shape);
         desc.rotation = Quat::from_rotation_y(i as f32 * 0.37) * Quat::from_rotation_x(0.2);
         b.insert(i, &desc);
     }
@@ -106,7 +153,7 @@ fn main() {
         }
         let mut b = (backend.make)();
         let t = Instant::now();
-        build(b.as_mut(), args.bodies, args.piles);
+        build(b.as_mut(), args.bodies, args.piles, args.shape);
         let insert = t.elapsed();
         let mut steps = Vec::with_capacity(args.steps as usize);
         let mut moved = Duration::ZERO;

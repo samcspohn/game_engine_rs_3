@@ -12,7 +12,17 @@ pub(super) struct Collider {
     pub shape: Shape,
     pub friction: f32,
     pub restitution: f32,
+    /// The rolling resistance times the radius it rolls on, as the most torque per unit of normal force.
+    pub rolling: f32,
     density: f32,
+}
+
+/// How far the shape's surface is rounded, which a box isn't.
+fn round(shape: Shape) -> f32 {
+    match shape {
+        Shape::Ball { radius } | Shape::Capsule { radius, .. } => radius,
+        Shape::Cuboid { .. } => 0.0,
+    }
 }
 
 impl Collider {
@@ -21,6 +31,7 @@ impl Collider {
             shape: d.shape,
             friction: d.friction,
             restitution: d.restitution,
+            rolling: d.rolling_resistance * round(d.shape),
             density: d.density,
         }
     }

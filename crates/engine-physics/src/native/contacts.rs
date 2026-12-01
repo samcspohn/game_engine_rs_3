@@ -152,6 +152,9 @@ mod tests {
             restitution: 0.0,
             points: Default::default(),
             count: 0,
+            rolling: 0.0,
+            rolling_impulse: Vec3::ZERO,
+            rolling_penalty: 0.0,
         };
         let mut found = Contacts::default();
         let work = Work {

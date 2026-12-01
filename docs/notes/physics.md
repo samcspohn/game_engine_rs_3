@@ -8,10 +8,10 @@ another solver) are built today.
 ## The pieces
 
 - **Components** a scene authors: `RigidBody`, and `BoxCollider`,
-  `SphereCollider`, `CapsuleCollider`, each with a nested `Surface`
-  (friction, restitution, density). A collider with no `RigidBody` is a fixed
-  body, the same rule Unity uses. That rule exists because the value model
-  has no enums yet. A body kind would otherwise be an enum field.
+  `SphereCollider`, `CapsuleCollider`, each with a nested `Surface` (friction,
+  restitution, density, rolling resistance). A collider with no `RigidBody` is
+  a fixed body, the same rule Unity uses. That rule exists because the value
+  model has no enums yet. A body kind would otherwise be an enum field.
 - **`Physics`**, a `System` on each simulating world that has a body. It owns
   one `Box<dyn PhysicsBackend>` and steps it in a background task, started
   after every component's `update`
@@ -105,6 +105,28 @@ job's results dropped. The job shares the pool with the frame, so the
 workers each `avbd` team gets depend on what the frame is using at the
 time.
 
+## Rolling resistance
+
+Friction stops a ball sliding but not rolling, so before this a ball pile
+rolled apart until angular damping stopped it, and at 1M almost none slept.
+It follows Box2D v3.
+
+- **The limit.** A contact resists its bodies turning against each other
+  about its two tangents, up to rolling resistance × radius × normal force.
+  Only balls and capsules have a radius here. A box tips over its edge
+  instead, so it isn't slowed. A pair takes the larger of its two shapes'
+  limits.
+- **`native`** solves two angular rows after friction, with their combined
+  impulse kept inside that limit, and carries the impulse to the next step.
+- **`avbd`** adds two angular penalty rows to each constraint on the turn
+  since the step began. They are bounded the same way, and their stiffness
+  grows only while they hold, like friction's. The force and stiffness both
+  carry to the next step, so a ball resting on a slope doesn't creep.
+- **Default 0.05.** A ball then slows at about 0.35 m/s², and from 3 m/s
+  rolls about 12 m before it sleeps in either solver. A test checks this.
+- **Rapier** has no rolling resistance on its colliders, so it ignores the
+  setting.
+
 ## Comparing backends
 
 - `cargo run -r -p engine-physics --example bench -- --bodies 10000` builds a
@@ -121,6 +143,28 @@ time.
 - `--piles N` on either splits the boxes into N separate piles on a square
   grid, two pile widths apart so they land as separate islands.
   `--bodies 1000000 --piles 1024` is the million-body bench.
+- `--shape ball|capsule|mixed` on the bench, or `--physics-shape` on
+  test-game, swaps the boxes, and mixed takes the three in turn. The ground
+  is walled in so balls can't roll off it. test-game's capsules use
+  `assets/capsule/capsule.obj`, which fits `CapsuleCollider`'s default.
+
+At 1M bodies over 300 steps, in ms per step for each 100 steps with `avbd`:
+
+| Shape | Step | Pair search | Awake at 100 / 200 / 300 |
+|---|---|---|---|
+| box | 177, 148, 79 | 17.7, 16.9, 8.8 | 970k, 293k, 139k |
+| ball | 162, 241, 109 | 13.2, 17.7, 14.4 | 1000k, 703k, 349k |
+| capsule | 185, 173, 83 | 16.7, 17.4, 10.3 | 999k, 571k, 140k |
+| mixed | 212, 175, 73 | 19.5, 19.7, 10.1 | 994k, 439k, 165k |
+
+- Balls and capsules settle because of [rolling
+  resistance](#rolling-resistance). Without it nearly every ball was still
+  awake at step 300, and the body pass took 94–111 ms the whole run.
+- A ball is set 0.15 m off centre in the bench and in test-game. On an exact
+  grid the tilt that topples boxes does nothing to a ball, so each pile
+  stood as columns of balls and slept at once.
+- Mixed piles cost more than boxes while falling. Their body pass takes
+  90 ms against 65 ms for boxes, and the team edge pass 9.5 ms against 1.9.
 
 The million-body bench's first 100 steps, with nearly every box awake, on the
 default pool at a 1/24 step, in ms per step:
@@ -199,6 +243,7 @@ moved to 3D.
   plus how far the two bodies can travel in one step. The solver lets the
   gap close but never pass zero, so a fast box stops at a surface instead of
   tunnelling into it.
+- **Rolling resistance.** See [Rolling resistance](#rolling-resistance).
 - **Solver.** Soft contacts over 4 substeps, each a solve with push-out and a
   relax without it, then one restitution pass. Overlap of up to `SLOP`
   (5 mm) is allowed at rest, which stops resting contacts flickering. Each
@@ -510,6 +555,14 @@ At 1M boxes the search went from 24.7 to 17.9 ms a step and finds the same
   the walking, from 1.16 to 0.57 thread-seconds a step, but each leaf then
   checked 11.5M found boxes instead of 4.9M. It saved 0.8 ms, and 8 leaves
   was no better.
+  - Leaves that neighbour in tree order can still be far apart, mostly once
+    few bodies are awake. One such group's walk found 425k boxes, so one
+    thread worked while the rest waited, and mixed shapes searched for
+    46 ms a step by step 300.
+  - So a group whose box is over 8 times its largest leaf walks one leaf at
+    a time. That brought mixed shapes' search at step 300 down to 7 ms and
+    boxes' from 8 ms to 5.8. Limits of 4 split too many groups, and 16 was
+    no different from 8.
 - **Four boxes at once.** The 4 leaves' boxes sit in SIMD lanes, so each
   found box is checked against all of them in one go, 1.9 ms.
 - **Prefetching.** After that check the group knows every pair it will

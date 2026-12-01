@@ -92,6 +92,21 @@ impl Row {
         }
     }
 
+    /// A row on the bodies' turning about `dir` alone. It is solved with a zero direction.
+    fn turning(dir: Vec3, inertia: (Mat3, Mat3), impulse: f32) -> Self {
+        let (ka, kb) = (inertia.0 * dir, inertia.1 * dir);
+        let k = dir.dot(ka + kb);
+        let mass = if k > 0.0 { 1.0 / k } else { 0.0 };
+        Self {
+            ja: dir,
+            jb: dir,
+            ka,
+            kb,
+            mass,
+            impulse,
+        }
+    }
+
     fn speed(&self, dir: Vec3, a: &Vel, b: &Vel) -> f32 {
         dir.dot(b.v - a.v) + self.jb.dot(b.w) - self.ja.dot(a.w)
     }
@@ -130,6 +145,9 @@ struct Constraint {
     tangents: [Vec3; 2],
     friction: f32,
     restitution: f32,
+    rolling: f32,
+    /// Against the bodies turning about each tangent.
+    roll: [Row; 2],
     soft: Soft,
     points: [Point; 4],
     count: usize,
@@ -278,6 +296,8 @@ pub(super) fn solve(
                 p.tangent_impulse =
                     c.tangents[0] * q.tangent[0].impulse + c.tangents[1] * q.tangent[1].impulse;
             }
+            contact.rolling_impulse =
+                c.tangents[0] * c.roll[0].impulse + c.tangents[1] * c.roll[1].impulse;
         }
     });
     let bs = Shared::new(bodies);
@@ -394,6 +414,8 @@ fn prepare(
         tangents,
         friction: c.friction,
         restitution: c.restitution,
+        rolling: c.rolling,
+        roll: tangents.map(|t| Row::turning(t, inertia, c.rolling_impulse.dot(t))),
         soft,
         points,
         count: c.count,
@@ -409,6 +431,9 @@ fn warm_start(c: &Constraint, vel: &Shared<Vel>) {
         for (r, t) in p.tangent.iter().zip(c.tangents) {
             r.apply(t, r.impulse, &ends, &mut a, &mut b);
         }
+    }
+    for r in &c.roll {
+        r.apply(Vec3::ZERO, r.impulse, &ends, &mut a, &mut b);
     }
     c.store(vel, a, b);
 }
@@ -447,21 +472,31 @@ fn solve_contact(
     }
     for p in &mut c.points[..c.count] {
         let max = c.friction * p.normal.impulse;
-        let [r0, r1] = &mut p.tangent;
-        let [t0, t1] = c.tangents;
-        let mut total = [
-            r0.impulse - r0.mass * r0.speed(t0, &a, &b),
-            r1.impulse - r1.mass * r1.speed(t1, &a, &b),
-        ];
-        let len = (total[0] * total[0] + total[1] * total[1]).sqrt();
-        if len > max {
-            total = total.map(|t| t * max / len);
-        }
-        r0.apply(t0, total[0] - r0.impulse, &ends, &mut a, &mut b);
-        r1.apply(t1, total[1] - r1.impulse, &ends, &mut a, &mut b);
-        (r0.impulse, r1.impulse) = (total[0], total[1]);
+        clamped(&mut p.tangent, c.tangents, max, &ends, &mut a, &mut b);
+    }
+    if c.rolling > 0.0 {
+        let normal: f32 = c.points[..c.count].iter().map(|p| p.normal.impulse).sum();
+        let max = c.rolling * normal;
+        clamped(&mut c.roll, [Vec3::ZERO; 2], max, &ends, &mut a, &mut b);
     }
     c.store(vel, a, b);
+}
+
+/// Solves two rows together, keeping their combined impulse within `max`.
+fn clamped(rows: &mut [Row; 2], dirs: [Vec3; 2], max: f32, ends: &Ends, a: &mut Vel, b: &mut Vel) {
+    let [r0, r1] = rows;
+    let [t0, t1] = dirs;
+    let mut total = [
+        r0.impulse - r0.mass * r0.speed(t0, a, b),
+        r1.impulse - r1.mass * r1.speed(t1, a, b),
+    ];
+    let len = (total[0] * total[0] + total[1] * total[1]).sqrt();
+    if len > max {
+        total = total.map(|t| t * max / len);
+    }
+    r0.apply(t0, total[0] - r0.impulse, ends, a, b);
+    r1.apply(t1, total[1] - r1.impulse, ends, a, b);
+    (r0.impulse, r1.impulse) = (total[0], total[1]);
 }
 
 fn restitution(c: &mut Constraint, vel: &Shared<Vel>) {

@@ -41,6 +41,8 @@ pub struct ShapeDesc {
     pub friction: f32,
     pub restitution: f32,
     pub density: f32,
+    /// Slows a ball or capsule rolling while it touches something. Rapier ignores it.
+    pub rolling_resistance: f32,
 }
 
 #[derive(Clone, Debug, PartialEq)]
