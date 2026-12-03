@@ -359,9 +359,10 @@ impl UiDemo {
             let screen = stats::screen();
             let prims = ui.prim_count();
             let fps = format!(
-                "{:.0} fps   {:.0} physics fps",
+                "{:.0} fps   {:.0} physics fps at {:.2}x speed",
                 stats::fps(),
-                engine::physics::steps_per_second()
+                engine::physics::steps_per_second(),
+                engine::physics::speed()
             );
             let text = match detail.selected(ui) {
                 0 => fps,

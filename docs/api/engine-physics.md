@@ -63,7 +63,7 @@ impl Collider for CapsuleCollider
 ```rust
 pub use backend::{;
 pub use components::{;
-pub use system::{Physics, STEP, steps_per_second};
+pub use system::{Physics, STEP, set_step_size, speed, step_size, steps_per_second};
 pub fn register_components()
 ```
 
@@ -94,7 +94,10 @@ impl PhysicsBackend for Rapier
 
 ```rust
 pub const STEP: f32 = 1.0 / 24.0;
+pub fn step_size() -> f32
+pub fn set_step_size(seconds: f32)
 pub fn steps_per_second() -> f32
+pub fn speed() -> f32
 pub struct Physics
 impl Drop for Finished
 impl Physics

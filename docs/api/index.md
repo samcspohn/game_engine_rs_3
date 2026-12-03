@@ -30,7 +30,7 @@ inside it.
 | `engine-core::inherit` | [engine-core/inherit.md](engine-core/inherit.md) | 186 | `Edit`, `SceneInstance` |
 | `engine-core::lib` | [engine-core/lib.md](engine-core/lib.md) | 215 | `App` |
 | `engine-core::material` | [engine-core/material.md](engine-core/material.md) | 463 | `MaterialData`, `MaterialId`, `MaterialRegistry`, `MaterialSlot` |
-| `engine-core::project` | [engine-core/project.md](engine-core/project.md) | 134 | `Settings` |
+| `engine-core::project` | [engine-core/project.md](engine-core/project.md) | 142 | `Settings` |
 | `engine-core::reflect` | [engine-core/reflect.md](engine-core/reflect.md) | 302 | `AssetKind`, `AssetRef`, `Export`, `Exportable`, `PropertyInfo`, `Value`, `ValueKind` |
 | `engine-core::registry` | [engine-core/registry.md](engine-core/registry.md) | 263 | `Index`, `Registry` |
 | `engine-core::resource` | [engine-core/resource.md](engine-core/resource.md) | 353 | `Res`, `ResId`, `Resource` |
@@ -42,7 +42,7 @@ inside it.
 | `engine-derive` | [engine-derive.md](engine-derive.md) | 154 | — |
 | `engine-editor-api` | [engine-editor-api.md](engine-editor-api.md) | 127 | — |
 | `engine-physics::native` | [engine-physics/native.md](engine-physics/native.md) | 674 | — |
-| `engine-physics` | [engine-physics.md](engine-physics.md) | 778 | `Backend`, `BodyDesc`, `BodyKind`, `BoxCollider`, `CapsuleCollider`, `MeshCollider`, `Physics`, `PhysicsBackend`, `RigidBody`, `Shape`, `ShapeDesc`, `SphereCollider`, `Surface`, `TriMesh` |
+| `engine-physics` | [engine-physics.md](engine-physics.md) | 807 | `Backend`, `BodyDesc`, `BodyKind`, `BoxCollider`, `CapsuleCollider`, `MeshCollider`, `Physics`, `PhysicsBackend`, `RigidBody`, `Shape`, `ShapeDesc`, `SphereCollider`, `Surface`, `TriMesh` |
 | `engine-render::assets` | [engine-render/assets.md](engine-render/assets.md) | 574 | `GpuMaterial`, `GpuMaterialStore`, `GpuMeshStore`, `GpuTextureStore`, `MeshTableEntry` |
 | `engine-render::ui` | [engine-render/ui/index.md](engine-render/ui/index.md) | 1089 | `BarMenu`, `Button`, `ButtonStyle`, `Checkbox`, `CheckboxStyle`, `DockSpace`, `DockStyle`, `Drag`, `DragNode`, `DragPanel`, `DropMark`, `Dropped`, `Event`, `Events`, +48 more |
 | `engine-render::camera` | [engine-render/camera.md](engine-render/camera.md) | 1260 | `CameraHandle`, `CameraResolution`, `CameraSceneResources`, `CameraState`, `DrawPlan`, `RenderCamera`, `WorldSource` |

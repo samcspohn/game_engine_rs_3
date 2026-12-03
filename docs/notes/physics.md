@@ -55,20 +55,35 @@ the shape sizes. They come back as a local pose when the entity has a parent.
 
 ## Time
 
-The backend steps at a fixed `STEP` of 1/30 s, in a background task on the
-engine's pool, so a frame never waits for it. Each frame adds its `dt` to
-the time owed, up to one step. Once the last job is done and a step is
-owed, the frame starts a job that makes the body changes queued since and
-takes one step. While a job runs, frames go on.
+The backend steps in a background task on the engine's pool, so a frame
+never waits for it. Each frame adds its `dt` to the time owed, up to one
+step. Once the last job is done and a step is owed, the frame starts a job
+that makes the body changes queued since and takes one step. While a job
+runs, frames go on.
 
-A job never takes more than one step, and time owed past one step is dropped.
-So when a step takes longer than the time it covers, the world runs in slow
-motion instead of falling behind, and the frame rate doesn't drop with it.
-Letting a job catch up on up to 4 steps could make the step count swing
-between 1 and 4, so results would come at uneven times. That was one suspect
-for a stutter seen in the game, not a measured cause. Before the background
-job, an 80,000-body pile ran all 4 steps every frame, at 3 fps on rapier and 7
-fps on `avbd`.
+The step is 1/24 s. A project sets its own with `physics_step` (in seconds)
+in `project.json`, and code with `physics::set_step_size`, which wins over
+the project and applies from the next job. A `physics_step` that isn't a
+positive number is reported, and the step stays 1/24 s. One step covers
+every world.
+
+A job never takes more than one step, and time owed past one step is
+dropped. So when a step takes longer than the time it covers, the world runs
+in slow motion instead of falling behind, and the frame rate doesn't drop
+with it.
+
+A step that grew toward the time a job took, smoothed and capped at 1/12 s,
+was tried and taken out. On 32 dropped 1,000-box piles, both backends were
+clean up to a 1/12 step, but at 1/8 `avbd` let boxes through the floor and
+piles stopped falling asleep. At 1M boxes a 1/12 step cost 1.65× a 1/24 one
+while the piles fell, so the landing ran no closer to real time, about 0.26×
+against 0.23×. Only settling sped up, to about 1.0× against 0.25×.
+
+Letting a job take several steps to catch up could make the step count
+swing between 1 and 4, so results would come at uneven times. That was one
+suspect for a stutter seen in the game, not a measured cause. Before the
+background job, an 80,000-body pile ran all 4 steps every frame, at 3 fps
+on rapier and 7 fps on `avbd`.
 
 The job and the frame split the pool while a step runs. Physics recruits only
 from the top 7/8 of its threads, and every other dispatch recruits only below
@@ -189,10 +204,10 @@ id to both components.
 - `ENGINE_PHYSICS_TRACE=1` prints the step time, steps per frame and
   write-back time per world every 2 s in a running game.
 - `steps_per_second()` counts the steps written back over the last second,
-  and test-game's overlay shows it as "physics fps" beside the frame rate. It
-  reads 24 while physics keeps up and less when a step takes longer than
-  `STEP`, because time owed past one step is dropped. It sums every world, so
-  it means one world's rate only when one world has physics.
+  and `speed()` sums the time they simulated, so 1 is real time. test-game's
+  overlay shows them as "physics fps at 0.50x speed" beside the frame rate.
+  Both sum every world, so they mean one world's rate only when one world
+  has physics.
 - Both print each phase's time per step, the bench every 100 steps and the
   trace every 2 s. `native` and `avbd` time their phases, and rapier reports
   none.

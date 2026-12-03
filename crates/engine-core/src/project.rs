@@ -38,6 +38,12 @@ pub struct Settings {
     /// like every other stored path.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub startup_scene: Option<PathBuf>,
+    /// Seconds of game time each physics step covers. 1/24 when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub physics_step: Option<f32>,
+    /// Keys the engine doesn't know, reported when the file is read.
+    #[serde(flatten, skip_serializing)]
+    unknown: std::collections::BTreeMap<String, serde_json::Value>,
 }
 
 /// The settings of the project [`enter`] entered, read once.
@@ -50,10 +56,15 @@ pub fn settings() -> &'static Settings {
         let Ok(text) = std::fs::read_to_string(PROJECT) else {
             return Settings::default();
         };
-        serde_json::from_str(&text).unwrap_or_else(|e| {
+        let settings: Settings = serde_json::from_str(&text).unwrap_or_else(|e| {
             eprintln!("{PROJECT}: {e}");
             Settings::default()
-        })
+        });
+        // Note: a misspelt key would otherwise do nothing without a word.
+        for key in settings.unknown.keys() {
+            eprintln!("{PROJECT}: unknown setting {key:?}, so it does nothing");
+        }
+        settings
     })
 }
 

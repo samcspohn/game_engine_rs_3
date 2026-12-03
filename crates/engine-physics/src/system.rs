@@ -2,7 +2,7 @@
 //! See docs/notes/physics.md#time.
 
 use std::collections::{BTreeSet, VecDeque};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -18,24 +18,65 @@ use crate::components::{
 };
 use crate::par;
 
+/// The step when neither the project's `physics_step` nor [`set_step_size`] sets one.
 pub const STEP: f32 = 1.0 / 24.0;
+/// The bits of the step every world takes, 0 until it is first read or set.
+static STEP_SIZE: AtomicU32 = AtomicU32::new(0);
+
+/// The step every world takes, in seconds.
+pub fn step_size() -> f32 {
+    if STEP_SIZE.load(Ordering::Relaxed) == 0 {
+        let s = engine_core::project::settings().physics_step;
+        let bits = s.filter(|s| *s > 0.0).unwrap_or_else(|| {
+            if let Some(bad) = s {
+                eprintln!(
+                    "{}: physics_step {bad} isn't a positive number of seconds, so it is {STEP}",
+                    engine_core::project::PROJECT
+                );
+            }
+            STEP
+        });
+        // Note: a step set in code before the first read wins.
+        let _ = STEP_SIZE.compare_exchange(0, bits.to_bits(), Ordering::Relaxed, Ordering::Relaxed);
+    }
+    f32::from_bits(STEP_SIZE.load(Ordering::Relaxed))
+}
+
+/// Sets the step every world takes from its next job on, over the project's `physics_step`.
+pub fn set_step_size(seconds: f32) {
+    assert!(
+        seconds > 0.0,
+        "a physics step must be a positive number of seconds, got {seconds}"
+    );
+    STEP_SIZE.store(seconds.to_bits(), Ordering::Relaxed);
+}
 const TRACE_EVERY: Duration = Duration::from_secs(2);
 
-/// When each step of the last second was written back.
-static STEPS: parking_lot::Mutex<VecDeque<Instant>> = parking_lot::Mutex::new(VecDeque::new());
+/// When each step of the last second was written back, and how long a step it was.
+static STEPS: parking_lot::Mutex<VecDeque<(Instant, f32)>> =
+    parking_lot::Mutex::new(VecDeque::new());
 
-/// Steps written back over the last second of real time.
+/// The steps written back over the last second of real time, and the time they simulated.
 /// Note: counts every world's steps, so it reads for one world only when one world has physics.
-pub fn steps_per_second() -> f32 {
+fn last_second() -> (usize, f32) {
     let mut steps = STEPS.lock();
     let now = Instant::now();
     while steps
         .front()
-        .is_some_and(|&t| now - t > Duration::from_secs(1))
+        .is_some_and(|&(t, _)| now - t > Duration::from_secs(1))
     {
         steps.pop_front();
     }
-    steps.len() as f32
+    (steps.len(), steps.iter().map(|s| s.1).sum())
+}
+
+pub fn steps_per_second() -> f32 {
+    last_second().0 as f32
+}
+
+/// Simulated seconds per real second over the last second, so 1 is real time.
+pub fn speed() -> f32 {
+    last_second().1
 }
 
 pub struct Physics {
@@ -79,6 +120,7 @@ struct Job {
     /// Whether `poses` holds a step not written back yet.
     fresh: bool,
     steps: u32,
+    dt: f32,
     took: Duration,
     phases: Vec<(&'static str, Duration)>,
 }
@@ -132,6 +174,7 @@ impl Physics {
             poses: Vec::new(),
             fresh: false,
             steps: 0,
+            dt: STEP,
             took: Duration::ZERO,
             phases: Vec::new(),
         };
@@ -191,7 +234,7 @@ impl Physics {
             (last[k as usize].epoch == was).then_some((k, p, q))
         });
         (self.epoch, self.since) = (epoch, 0.0);
-        self.span = (STEP * job.steps as f32).max(job.took.as_secs_f32());
+        self.span = (job.dt * job.steps as f32).max(job.took.as_secs_f32());
     }
 
     /// Writes each body's pose blended between its last two, by the time since the newest came.
@@ -221,8 +264,8 @@ impl Physics {
         self.name
     }
 
-    /// Runs `steps` steps in the background, after this frame's body changes.
-    fn spawn(&mut self, steps: u32) {
+    /// Runs `steps` steps of `dt` in the background, after this frame's body changes.
+    fn spawn(&mut self, steps: u32, dt: f32) {
         let changes = std::mem::take(&mut self.changes);
         let (job, running) = (self.job.clone(), self.running.clone());
         self.gone.clear();
@@ -241,9 +284,9 @@ impl Physics {
                 }
                 let start = Instant::now();
                 for _ in 0..steps {
-                    job.backend.step(STEP);
+                    job.backend.step(dt);
                 }
-                (job.steps, job.took) = (steps, start.elapsed());
+                (job.steps, job.dt, job.took) = (steps, dt, start.elapsed());
                 add_phases(&mut job.phases, job.backend.phases());
                 if steps > 0 {
                     job.backend.moved(&mut job.poses);
@@ -420,7 +463,8 @@ impl System for Physics {
             }
         }
         // Note: a job takes one step, so time owed past that is dropped rather than caught up.
-        self.pending = (self.pending + dt).min(STEP);
+        let step = step_size();
+        self.pending = (self.pending + dt).min(step);
         self.since += dt;
         let h = world.hierarchy();
         let start = Instant::now();
@@ -432,24 +476,24 @@ impl System for Physics {
             j.fresh = false;
             self.take(h, j);
             let phases = std::mem::take(&mut j.phases);
-            (j.backend.len(), j.steps, j.took, phases)
+            (j.backend.len(), j.steps, j.dt, j.took, phases)
         });
         drop(job);
-        if let Some(&(_, steps, ..)) = taken.as_ref() {
+        if let Some(&(_, steps, dt, ..)) = taken.as_ref() {
             STEPS
                 .lock()
-                .extend(std::iter::repeat_n(start, steps as usize));
+                .extend(std::iter::repeat_n((start, dt), steps as usize));
         }
         self.blend(h, dt);
-        if let (Some(trace), Some((bodies, steps, took, phases))) = (&mut self.trace, taken) {
+        if let (Some(trace), Some((bodies, steps, _, took, phases))) = (&mut self.trace, taken) {
             add_phases(&mut trace.phases, phases);
             trace.record(self.name, bodies, steps, took, start.elapsed());
         }
-        let steps = (self.pending >= STEP) as u32;
+        let steps = (self.pending >= step) as u32;
         if !idle || (steps == 0 && self.changes.is_empty()) {
             return;
         }
-        self.pending -= steps as f32 * STEP;
+        self.pending -= steps as f32 * step;
         for &k in &self.kinematic {
             if let Some(t) = h.get_transform(k) {
                 let g = t.lock();
@@ -457,7 +501,7 @@ impl System for Physics {
                 self.changes.push(Change::Kinematic(k, pose.0, pose.1));
             }
         }
-        self.spawn(steps);
+        self.spawn(steps, step);
     }
 }
 

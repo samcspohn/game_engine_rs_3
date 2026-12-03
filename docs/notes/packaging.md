@@ -37,12 +37,14 @@ shell, not to the project — `project::pin` exists to canonicalise those before
 
 ## The project file
 
-`project.json`, at the project root, is what the project says about itself.
-Today that is one setting:
+`project.json`, at the project root, is what the project says about itself:
 
 ```json
-{ "name": "test-game", "startup_scene": "scenes/cube.scene" }
+{ "name": "test-game", "startup_scene": "scenes/cube.scene", "physics_step": 0.02 }
 ```
+
+`physics_step` is the seconds of game time each physics step covers, 1/24
+when absent ([physics](physics.md#time)).
 
 `startup_scene` is the scene the game opens with — read by the game binary at
 startup, by the editor's [play](play-mode.md) button, and by the packager,
@@ -57,7 +59,8 @@ job is to describe the *build*, not the game.
 A missing file is an empty one — a directory of scenes with no settings is
 still a project, it just has nothing to play — and a file that will not parse
 is reported and then treated as absent, because a typo in one setting should
-not stop the editor opening the project it is in.
+not stop the editor opening the project it is in. A key the engine doesn't
+know is reported too, so a misspelt setting doesn't do nothing silently.
 
 ## The bundle
 

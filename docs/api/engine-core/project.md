@@ -10,7 +10,7 @@ one item you are changing, not the module to find out what exists.
 pub const MANIFEST: &str = "game.json";
 pub const PROJECT: &str = "project.json";
 pub struct Settings
-  pub name: Option<String>, pub startup_scene: Option<PathBuf>
+  pub name: Option<String>, pub startup_scene: Option<PathBuf>, pub physics_step: Option<f32>
 pub fn settings() -> &'static Settings
 pub fn enter(fallback: impl Into<PathBuf>) -> std::io::Result<PathBuf>
 pub fn pin(path: &str) -> PathBuf

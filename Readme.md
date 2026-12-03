@@ -208,10 +208,11 @@ see [gpu-driven rendering](docs/notes/gpu-driven-rendering.md).
 `RigidBody` and `BoxCollider` / `SphereCollider` / `CapsuleCollider` /
 `MeshCollider` (a mesh asset's triangles, for fixed and kinematic bodies) are
 components, stepped by a per-world `Physics` system through a batch-shaped
-`PhysicsBackend` trait. `ENGINE_PHYSICS` picks rapier (the default),
-`native`, the engine's own Box2D-style solver, or `avbd`, the same backend
-with an augmented vertex block descent solver. `--example bench` times every
-registered one on the same scene. See
+`PhysicsBackend` trait. `ENGINE_PHYSICS` picks `avbd` (the default), the
+engine's own backend with an augmented vertex block descent solver,
+`native`, the same backend with a Box2D-style solver, or rapier. The step is
+1/24 s unless `project.json`'s `physics_step` or `set_step_size` sets it.
+`--example bench` times every registered one on the same scene. See
 [physics](docs/notes/physics.md).
 
 ## engine-render

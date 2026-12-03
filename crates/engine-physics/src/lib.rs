@@ -19,7 +19,7 @@ pub use backend::{
 pub use components::{
     BoxCollider, CapsuleCollider, MeshCollider, RigidBody, SphereCollider, Surface,
 };
-pub use system::{Physics, STEP, steps_per_second};
+pub use system::{Physics, STEP, set_step_size, speed, step_size, steps_per_second};
 
 pub fn register_components() {
     static ONCE: std::sync::Once = std::sync::Once::new();
