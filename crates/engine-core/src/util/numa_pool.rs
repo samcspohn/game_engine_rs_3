@@ -1266,65 +1266,17 @@ fn worker_loop(ctx: &Ctx) {
 // ─────────────────────────── topology / pinning ───────────────────────────
 
 fn detect_topology() -> Vec<Vec<usize>> {
-    #[cfg(target_os = "linux")]
-    {
-        use std::fs;
-        if let Ok(rd) = fs::read_dir("/sys/devices/system/node") {
-            let mut nodes: Vec<(usize, Vec<usize>)> = Vec::new();
-            for e in rd.flatten() {
-                let name = e.file_name();
-                let s = name.to_string_lossy();
-                if let Some(idx) = s.strip_prefix("node") {
-                    if let Ok(nid) = idx.parse::<usize>() {
-                        let list = fs::read_to_string(e.path().join("cpulist")).unwrap_or_default();
-                        let cpus = parse_cpulist(&list);
-                        if !cpus.is_empty() {
-                            nodes.push((nid, cpus));
-                        }
-                    }
-                }
-            }
-            if !nodes.is_empty() {
-                nodes.sort_by_key(|(n, _)| *n);
-                return nodes.into_iter().map(|(_, c)| c).collect();
-            }
-        }
-    }
-    let n = thread::available_parallelism()
-        .map(|x| x.get())
-        .unwrap_or(1);
-    vec![(0..n).collect()]
+    let Ok(topology) = crate::util::numa::NumaTopology::detect() else {
+        let n = thread::available_parallelism().map_or(1, |x| x.get());
+        return vec![(0..n).collect()];
+    };
+    let nodes = topology.nodes().iter().map(|n| n.cpus.clone());
+    nodes.filter(|cpus| !cpus.is_empty()).collect()
 }
 
-#[cfg(target_os = "linux")]
-fn parse_cpulist(s: &str) -> Vec<usize> {
-    let mut v = Vec::new();
-    for part in s.trim().split(',') {
-        if part.is_empty() {
-            continue;
-        }
-        if let Some((a, b)) = part.split_once('-') {
-            if let (Ok(a), Ok(b)) = (a.trim().parse::<usize>(), b.trim().parse::<usize>()) {
-                v.extend(a..=b);
-            }
-        } else if let Ok(a) = part.trim().parse::<usize>() {
-            v.push(a);
-        }
-    }
-    v
-}
-
-#[cfg(target_os = "linux")]
 fn pin_to(cpu: usize) {
-    unsafe {
-        let mut set: libc::cpu_set_t = std::mem::zeroed();
-        libc::CPU_ZERO(&mut set);
-        libc::CPU_SET(cpu, &mut set);
-        libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set);
-    }
+    let _ = crate::util::numa::restrict_affinity_to(&[cpu]);
 }
-#[cfg(not(target_os = "linux"))]
-fn pin_to(_cpu: usize) {}
 
 // ──────────────────────────── global pool ─────────────────────────────────
 //

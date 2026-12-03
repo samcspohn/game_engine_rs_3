@@ -167,7 +167,7 @@ fn staging_pool() -> Option<&'static parallel::Pool> {
         // confine the main thread (and everything it later spawns) to the
         // GPU's node, which is exactly what this is trying to avoid, so
         // both affinity calls are fatal on error.
-        let saved = numa::current_affinity().expect("sched_getaffinity failed");
+        let saved = numa::current_affinity().expect("reading this thread's CPUs failed");
         numa::restrict_affinity_to(&cpus)
             .unwrap_or_else(|e| panic!("sched_setaffinity to GPU node {node} failed: {e}"));
         let pool = parallel::Pool::new(parallel::BackendKind::from_env(), n_threads);
@@ -232,12 +232,12 @@ fn init_pinned_thread_pool() {
     // `mbind`) does nothing here: the cost is cache residency, not page
     // residency.
     //
-    // Defaults **on**: this is the best-measured configuration (803 FPS
-    // versus 622 unbound on `--shapes 1000000`). Confining the process does
-    // cost every other subsystem half the machine, but the alternative —
-    // binding only a separate staging pool — measured worse, because two
-    // pools evict each other (see `ENGINE_STAGING_POOL` in the frame-loop note). One pool,
-    // node-local, wins.
+    // Defaults **off**, so `ENGINE_GPU_NODE_AFFINITY=1` turns it on. It is
+    // the best-measured rendering setup (803 FPS versus 622 unbound on
+    // `--shapes 1000000`), but it costs every other subsystem half the
+    // machine, and physics wants every core. Binding only a separate staging
+    // pool measured worse, because two pools evict each other (see
+    // `ENGINE_STAGING_POOL` in the frame-loop note).
     //
     // No-op on single-socket machines (one node owns every CPU) and
     // wherever the kernel reports no GPU affinity.
@@ -248,7 +248,7 @@ fn init_pinned_thread_pool() {
             "0" | "false" => false,
             _ => panic!("ENGINE_GPU_NODE_AFFINITY must be 0/1/true/false, got {v:?}"),
         })
-        .unwrap_or(true);
+        .unwrap_or(false);
     if gpu_node_affinity {
         if let (Some(node), Ok(topo)) = (numa::gpu_numa_node(), NumaTopology::detect()) {
             if topo.num_nodes() > 1 {
@@ -273,16 +273,12 @@ fn init_pinned_thread_pool() {
 
     // Filtered by the cpuset, so the worker count and the CPUs the pool pins
     // to stay inside what numactl, cgroups or taskset allow.
-    let core_ids = core_affinity::get_core_ids()
-        .expect("core_affinity::get_core_ids() returned None — cannot enumerate logical cores");
-    assert!(
-        !core_ids.is_empty(),
-        "core_affinity returned an empty core list"
-    );
-    let available: std::collections::HashSet<usize> = core_ids.iter().map(|c| c.id).collect();
+    let core_ids = numa::current_affinity()
+        .unwrap_or_else(|e| panic!("reading the CPUs this process may use failed: {e}"));
+    assert!(!core_ids.is_empty(), "this process may use no CPU");
+    let available: std::collections::HashSet<usize> = core_ids.iter().copied().collect();
 
-    let raw = NumaTopology::detect()
-        .unwrap_or_else(|_| NumaTopology::single_node(core_ids.iter().map(|c| c.id).collect()));
+    let raw = NumaTopology::detect().unwrap_or_else(|_| NumaTopology::single_node(core_ids));
 
     let topology: Vec<Vec<usize>> = raw
         .nodes()
@@ -304,7 +300,8 @@ fn init_pinned_thread_pool() {
     // ENGINE_NUM_THREADS / RAYON_NUM_THREADS: total participant count
     // (workers + main thread). We subtract one for the main thread so the
     // user-specified value matches the overall thread budget. With no env
-    // var, default to one worker per CPU in the cpuset-filtered topology.
+    // var, default to one participant per core in the cpuset, because a
+    // core's second thread made physics and staging slower.
     let n_workers =
         match std::env::var("ENGINE_NUM_THREADS").or_else(|_| std::env::var("RAYON_NUM_THREADS")) {
             Ok(s) => {
@@ -314,7 +311,7 @@ fn init_pinned_thread_pool() {
                 assert!(total > 0, "engine pool participant count must be > 0");
                 total.saturating_sub(1).max(1)
             }
-            Err(_) => topology.iter().map(|n| n.len()).sum::<usize>().max(1),
+            Err(_) => numa::cores(&topology.concat()).saturating_sub(1).max(1),
         };
 
     // Backend is selected via ENGINE_POOL_BACKEND (mypool | rayon | orx);

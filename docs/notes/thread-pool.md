@@ -7,9 +7,11 @@ older pools still in the tree are for.
 `init_pinned_thread_pool` before constructing the winit event loop.
 `ENGINE_NUM_THREADS` (or `RAYON_NUM_THREADS`) sets the **total** participant
 count including the external/main caller; the pool receives `(total - 1)`
-worker threads. Workers and main are each pinned to one CPU, see
-[Pinning](#pinning), and `ENGINE_NO_PIN=1` turns that off. Per project rules,
-bad configuration panics rather than silently falling back.
+worker threads. It defaults to one per core in the cpuset, because a core's
+second thread made physics and staging slower (128 on a 2×64-core EPYC).
+Workers and main are each pinned to one CPU, see [Pinning](#pinning), and
+`ENGINE_NO_PIN=1` turns that off. Per project rules, bad configuration panics
+rather than silently falling back.
 
 The active scheduler is
 [`engine_core::util::my_thread_pool`](../../crates/engine-core/src/util/my_thread_pool.rs):
@@ -108,6 +110,28 @@ threads that was 301 ms a step against 272 ms
 engine spawns from main afterwards, like `sclk-monitor` and the poke
 socket, call `unpin_current_thread` so they don't share main's CPU. Only
 the mypool backend pins, so another backend needs `ENGINE_NO_PIN=1`.
+
+**Linux and Windows.** `util::numa` reads the nodes, cores and allowed CPUs
+from `/sys` on Linux and from `GetSystemCpuSetInformation` on Windows, so
+the defaults, `cores_first` and node teams work the same on both. A Windows
+CPU index is its processor group times 64 plus its place in the group, so
+machines over 64 CPUs (several groups) get distinct indices. Windows pins
+with `SetThreadGroupAffinity`, which binds within one group only. A set over
+several groups falls back to a CPU set hint, used only to widen a helper
+thread. Differences from Linux:
+
+* A new Windows thread doesn't take its creator's CPUs. So narrowing main to
+  spawn a node-local pool, as the GPU-node confinement does, would not work
+  there. It doesn't arise yet, because Windows doesn't look for the GPU's
+  node.
+* Physics can't move pages to a node (no `mbind`). A team's buffer lands
+  where its own threads first write it, which is the team's node unless the
+  allocator hands back memory touched elsewhere.
+* CPUs that Game Mode keeps for another process are left out. A `start
+  /affinity` mask is honoured only within main's own group.
+
+None of this has run on Windows yet, only `cargo check --target
+x86_64-pc-windows-gnu` of engine-core and engine-physics.
 
 `global::node_teams(n)` cuts participants `0..n` into runs on one NUMA
 node each, from the CPUs the pool was pinned to. Physics gives each run its

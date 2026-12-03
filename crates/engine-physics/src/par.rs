@@ -6,19 +6,18 @@ use std::ops::Range;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+use engine_core::util::numa_mem;
 pub(super) use engine_core::util::parallel::global::Team;
 use engine_core::util::parallel::{Split, global};
-use engine_core::util::{numa, numa_mem};
 use parking_lot::Mutex;
 
 /// The most threads one dispatch may recruit, set by `ENGINE_PHYSICS_THREADS`.
-/// Note: one per core by default, because a core's second thread made every pile slower.
+/// Note: the whole pool by default, which is one thread per core unless `ENGINE_NUM_THREADS` says more.
 fn threads() -> usize {
     static THREADS: OnceLock<usize> = OnceLock::new();
     *THREADS.get_or_init(|| {
         let set = std::env::var("ENGINE_PHYSICS_THREADS").ok();
-        let cores = global::num_threads() / numa::threads_per_core();
-        let n = set.map_or(cores, |n| {
+        let n = set.map_or(global::num_threads(), |n| {
             n.parse().expect("ENGINE_PHYSICS_THREADS must be a number")
         });
         n.clamp(1, global::num_threads())
@@ -79,7 +78,7 @@ fn find_teams() -> Vec<Team> {
     let w = workers();
     let (start, end) = (w.start, w.end.max(w.start + 2));
     let mid = (start + end) / 2;
-    let nodes = numa::NumaTopology::detect().map_or(1, |t| t.num_nodes());
+    let nodes = engine_core::util::numa::NumaTopology::detect().map_or(1, |t| t.num_nodes());
     let node = |i: u32| (nodes > 1).then_some(i);
     let team = |i: u32, threads: Range<usize>| Team {
         node: node(i),
@@ -412,6 +411,10 @@ fn place<T>(part: &mut Vec<T>, t: usize) {
     let Some(node) = teams()[t].node else {
         return;
     };
+    // Note: only Linux can move pages. Elsewhere a part's pages land where its team first writes them, on its node.
+    if !cfg!(target_os = "linux") {
+        return;
+    }
     let bytes = part.capacity() * size_of::<T>();
     numa_mem::mbind_to_node(part.as_mut_ptr().cast(), bytes, node).unwrap_or_else(|e| {
         panic!(

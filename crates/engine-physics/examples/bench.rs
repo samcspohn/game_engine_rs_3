@@ -160,15 +160,15 @@ fn ms(d: Duration) -> f64 {
 
 fn main() {
     let args = Args::parse();
-    // Note: counts the calling thread, as `ENGINE_NUM_THREADS` does in the engine.
+    // Note: pinned like the engine's pool, so the numbers match the game.
+    let mut cpus = numa::current_affinity().expect("read the cpu affinity");
+    // Note: counts the calling thread and defaults to one per core, as `ENGINE_NUM_THREADS` does in the engine.
     let threads = match std::env::var("ENGINE_NUM_THREADS") {
         Ok(n) => n
             .parse()
             .expect("ENGINE_NUM_THREADS must be a positive integer"),
-        Err(_) => std::thread::available_parallelism().map_or(1, |n| n.get()),
+        Err(_) => numa::cores(&cpus),
     };
-    // Note: pinned like the engine's pool, so the numbers match the game.
-    let mut cpus = numa::current_affinity().expect("read the cpu affinity");
     numa::cores_first(&mut cpus);
     global::init_pinned(BackendKind::from_env(), threads.max(2) - 1, &cpus);
     println!("engine pool: {} threads", global::num_threads());

@@ -90,18 +90,18 @@ pub struct Backend {
 }
 
 const BUILTIN: &[Backend] = &[
-    #[cfg(feature = "rapier")]
     Backend {
-        name: "rapier",
-        make: crate::rapier::make,
+        name: "avbd",
+        make: crate::native::make_avbd,
     },
     Backend {
         name: "native",
         make: crate::native::make,
     },
+    #[cfg(feature = "rapier")]
     Backend {
-        name: "avbd",
-        make: crate::native::make_avbd,
+        name: "rapier",
+        make: crate::rapier::make,
     },
 ];
 

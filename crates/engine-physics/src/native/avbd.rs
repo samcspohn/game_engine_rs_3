@@ -305,7 +305,12 @@ pub(super) fn solve(
         let (i, c) = picks[t][j];
         let (a, b) = (slot[c.a as usize], slot[c.b as usize]);
         let at = (bodies[c.a as usize].position, bodies[c.b as usize].position);
-        prepare(c, i, a, b, at)
+        let (ma, mb) = (mover(a as usize).mass, mover(b as usize).mass);
+        let lighter = match ma > 0.0 && mb > 0.0 {
+            true => ma.min(mb),
+            false => ma.max(mb),
+        };
+        prepare(c, i, a, b, at, (lighter / (dt * dt)).max(K_MIN))
     });
     adjacency(edge_parts, offsets, constraints, &cut, &solved);
     laps.lap("avbd prepare");
@@ -458,7 +463,16 @@ pub(super) fn solve(
     laps.lap("avbd finish");
 }
 
-fn prepare(c: &Contact, contact: u32, a: u32, b: u32, (pa, pb): (Vec3, Vec3)) -> Constraint {
+/// `least` is the stiffness a contact starts from, the lighter body's mass over the step squared.
+/// Note: from `K_MIN` a new contact took most of the iterations to stiffen, so a box landing on a column skidded off.
+fn prepare(
+    c: &Contact,
+    contact: u32,
+    a: u32,
+    b: u32,
+    (pa, pb): (Vec3, Vec3),
+    least: f32,
+) -> Constraint {
     let n = c.normal;
     let (t1, t2) = n.any_orthonormal_pair();
     let mut points = [Point::default(); 4];
@@ -466,7 +480,7 @@ fn prepare(c: &Contact, contact: u32, a: u32, b: u32, (pa, pb): (Vec3, Vec3)) ->
         let gap = src.separation + SLOP;
         // Note: only an overlap is eased out, so a gap still closes in one step.
         let c0 = if gap < 0.0 { gap * (1.0 - ALPHA) } else { gap };
-        let [kn, kt] = src.penalty.map(|k| (GAMMA * k).clamp(K_MIN, K_MAX));
+        let [kn, kt] = src.penalty.map(|k| (GAMMA * k).clamp(least, K_MAX));
         let mut lambda = Vec3::new(
             src.normal_impulse,
             src.tangent_impulse.dot(t1),

@@ -1,24 +1,16 @@
-//! NUMA topology probe.
+//! NUMA topology, CPU cores and thread pinning.
 //!
-//! Reads `/sys/devices/system/node/` on Linux to enumerate nodes and the
-//! logical CPUs each contains. Used by the thread pool and (in later
-//! phases) by per-page memory binding for the SoA backing storage.
-//!
-//! Per project rules: no fallbacks. If `/sys` lookups fail, the engine
-//! panics — we want to know about it explicitly rather than silently
-//! degrade to "one giant node" and lose the NUMA-aware dispatch.
-//!
-//! For non-Linux developer machines (e.g. WSL without /sys/node
-//! visible), [`NumaTopology::single_node`] synthesises a 1-node topology
-//! containing the supplied CPU set so the rest of the engine can still
-//! work — only the renderer's pool init reaches for `single_node` as an
-//! explicit fallback when `/sys/devices/system/node/` doesn't exist.
+//! Linux reads `/sys`, and Windows asks for its CPU sets. A CPU's index on Windows is
+//! its processor group times the bits in a `usize`, plus its place in the group, so it
+//! matches a group affinity mask. Other systems report no topology and leave threads
+//! unpinned. See docs/notes/thread-pool.md.
 
+#[cfg(not(windows))]
 use std::fs;
 use std::io;
 
 /// One NUMA node: its id and the list of logical CPU indices it
-/// contains. CPU indices match `core_affinity::CoreId::id`.
+/// contains, by the same CPU index as [`current_affinity`].
 #[derive(Debug, Clone)]
 pub struct NumaNode {
     pub id: u32,
@@ -35,6 +27,7 @@ impl NumaTopology {
     /// Probe `/sys/devices/system/node/`. Returns the list of online
     /// nodes and their CPU sets. Fails (returns `Err`) if `/sys` is
     /// unavailable or any node's `cpulist` is missing/malformed.
+    #[cfg(not(windows))]
     pub fn detect() -> io::Result<Self> {
         let online_path = "/sys/devices/system/node/online";
         let online = fs::read_to_string(online_path)?;
@@ -55,6 +48,22 @@ impl NumaTopology {
                 cpus,
             });
         }
+        Ok(Self { nodes })
+    }
+
+    #[cfg(windows)]
+    pub fn detect() -> io::Result<Self> {
+        let mut nodes: Vec<NumaNode> = Vec::new();
+        for c in win::cpus() {
+            match nodes.iter_mut().find(|n| n.id == c.node) {
+                Some(n) => n.cpus.push(c.cpu),
+                None => nodes.push(NumaNode {
+                    id: c.node,
+                    cpus: vec![c.cpu],
+                }),
+            }
+        }
+        nodes.sort_by_key(|n| n.id);
         Ok(Self { nodes })
     }
 
@@ -132,6 +141,7 @@ pub fn gpu_numa_node() -> Option<u32> {
     best
 }
 
+/// Note: Windows doesn't look for the GPU's node yet.
 #[cfg(not(target_os = "linux"))]
 pub fn gpu_numa_node() -> Option<u32> {
     None
@@ -172,29 +182,82 @@ pub fn restrict_affinity_to(cpus: &[usize]) -> io::Result<()> {
     Ok(())
 }
 
-#[cfg(not(target_os = "linux"))]
+/// Note: Windows threads don't take on their creator's CPUs, unlike Linux.
+/// A thread can only be bound within one processor group, so a set over several groups is a CPU set hint.
+#[cfg(windows)]
+pub fn restrict_affinity_to(cpus: &[usize]) -> io::Result<()> {
+    use windows_sys::Win32::System::SystemInformation::GROUP_AFFINITY;
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentThread, SetThreadGroupAffinity, SetThreadSelectedCpuSets,
+    };
+    let Some(&first) = cpus.first() else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "restrict_affinity_to called with an empty CPU set",
+        ));
+    };
+    let group = first / win::BITS;
+    let ok = if cpus.iter().all(|c| c / win::BITS == group) {
+        let affinity = GROUP_AFFINITY {
+            Mask: cpus.iter().fold(0, |m, c| m | 1 << (c % win::BITS)),
+            Group: group as u16,
+            Reserved: [0; 3],
+        };
+        // SAFETY: `affinity` outlives the call, and a null previous affinity is allowed.
+        unsafe { SetThreadGroupAffinity(GetCurrentThread(), &affinity, std::ptr::null_mut()) }
+    } else {
+        let all = win::cpus().iter().filter(|c| cpus.contains(&c.cpu));
+        let ids: Vec<u32> = all.map(|c| c.id).collect();
+        // SAFETY: `ids` holds `ids.len()` CPU set ids and outlives the call.
+        unsafe { SetThreadSelectedCpuSets(GetCurrentThread(), ids.as_ptr(), ids.len() as u32) }
+    };
+    match ok {
+        0 => Err(io::Error::last_os_error()),
+        _ => Ok(()),
+    }
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
 pub fn restrict_affinity_to(_cpus: &[usize]) -> io::Result<()> {
     Ok(())
 }
 
-/// How many hardware threads share one core, from cpu0's siblings. 1 if unknown.
-pub fn threads_per_core() -> usize {
-    let siblings = "/sys/devices/system/cpu/cpu0/topology/thread_siblings_list";
-    let list = std::fs::read_to_string(siblings).ok();
-    let cpus = list.and_then(|s| parse_cpulist(s.trim()).ok());
-    cpus.map_or(1, |c| c.len().max(1))
+/// The CPUs that share `cpu`'s core, itself included, or `None` where `/sys` doesn't say.
+#[cfg(not(windows))]
+fn siblings(cpu: usize) -> Option<Vec<usize>> {
+    let path = format!("/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list");
+    let list = std::fs::read_to_string(path).ok();
+    list.and_then(|s| parse_cpulist(s.trim()).ok())
+}
+
+#[cfg(windows)]
+fn siblings(cpu: usize) -> Option<Vec<usize>> {
+    let core = win::cpus().iter().find(|c| c.cpu == cpu)?.core;
+    let same = win::cpus().iter().filter(|c| c.core == core);
+    Some(same.map(|c| c.cpu).collect())
 }
 
 /// Puts every core's first thread before any core's second, and keeps the order otherwise.
 /// Note: so a dispatch of one thread per core lands on separate cores, on every node.
 pub fn cores_first(cpus: &mut [usize]) {
     cpus.sort_by_key(|&cpu| {
-        let siblings = format!("/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list");
-        let list = std::fs::read_to_string(siblings).ok();
-        let list = list.and_then(|s| parse_cpulist(s.trim()).ok());
-        list.and_then(|l| l.iter().position(|&c| c == cpu))
+        siblings(cpu)
+            .and_then(|l| l.iter().position(|&c| c == cpu))
             .unwrap_or(0)
     });
+}
+
+/// How many cores `cpus` are on. Each CPU counts as its own core where `/sys` doesn't say.
+pub fn cores(cpus: &[usize]) -> usize {
+    let core = |&cpu: &usize| {
+        siblings(cpu)
+            .and_then(|l| l.first().copied())
+            .unwrap_or(cpu)
+    };
+    cpus.iter()
+        .map(core)
+        .collect::<std::collections::HashSet<_>>()
+        .len()
 }
 
 /// The calling thread's current CPU affinity mask, as a CPU index list.
@@ -218,11 +281,114 @@ pub fn current_affinity() -> io::Result<Vec<usize>> {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+/// Note: a Windows thread may also be moved to any other processor group, so every CPU outside its own group counts.
+/// CPUs that Game Mode keeps for another process don't.
+#[cfg(windows)]
+pub fn current_affinity() -> io::Result<Vec<usize>> {
+    use windows_sys::Win32::System::SystemInformation::GROUP_AFFINITY;
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadGroupAffinity};
+    let mut a = GROUP_AFFINITY::default();
+    // SAFETY: `a` is a valid place for the call to write.
+    if unsafe { GetThreadGroupAffinity(GetCurrentThread(), &mut a) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let allowed =
+        |c: usize| c / win::BITS != a.Group as usize || a.Mask >> (c % win::BITS) & 1 == 1;
+    let cpus = win::cpus().iter().filter(|c| c.ours && allowed(c.cpu));
+    Ok(cpus.map(|c| c.cpu).collect())
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
 pub fn current_affinity() -> io::Result<Vec<usize>> {
     Ok(Vec::new())
 }
 
+#[cfg(windows)]
+mod win {
+    use std::sync::OnceLock;
+    use windows_sys::Win32::System::SystemInformation::{
+        CpuSetInformation, GetSystemCpuSetInformation, SYSTEM_CPU_SET_INFORMATION,
+    };
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+    /// CPUs in one processor group, which is also the bits in a group affinity mask.
+    pub const BITS: usize = usize::BITS as usize;
+
+    pub struct Cpu {
+        pub cpu: usize,
+        /// The CPU set id that `SetThreadSelectedCpuSets` takes.
+        pub id: u32,
+        /// Processor group, and the first CPU of the core within it.
+        pub core: (u16, u8),
+        pub node: u32,
+        /// False when Game Mode keeps it for another process.
+        pub ours: bool,
+    }
+
+    /// Every logical CPU in the machine, read once.
+    pub fn cpus() -> &'static [Cpu] {
+        static CPUS: OnceLock<Vec<Cpu>> = OnceLock::new();
+        CPUS.get_or_init(|| {
+            let mut len = 0;
+            // SAFETY: a null buffer only asks for the length.
+            unsafe {
+                GetSystemCpuSetInformation(
+                    std::ptr::null_mut(),
+                    0,
+                    &mut len,
+                    GetCurrentProcess(),
+                    0,
+                )
+            };
+            let mut buf = vec![0u8; len as usize];
+            // SAFETY: `buf` holds `len` bytes.
+            let ok = unsafe {
+                GetSystemCpuSetInformation(
+                    buf.as_mut_ptr().cast(),
+                    len,
+                    &mut len,
+                    GetCurrentProcess(),
+                    0,
+                )
+            };
+            assert!(
+                ok != 0,
+                "GetSystemCpuSetInformation failed: {}",
+                std::io::Error::last_os_error()
+            );
+            let mut out = Vec::new();
+            let mut at = 0;
+            while at < len as usize {
+                // SAFETY: the buffer holds whole entries back to back, each led by its size.
+                let e = unsafe {
+                    buf.as_ptr()
+                        .add(at)
+                        .cast::<SYSTEM_CPU_SET_INFORMATION>()
+                        .read_unaligned()
+                };
+                at += e.Size as usize;
+                if e.Type != CpuSetInformation {
+                    continue;
+                }
+                // SAFETY: a `CpuSetInformation` entry holds a CPU set.
+                let s = unsafe { e.Anonymous.CpuSet };
+                // SAFETY: the flags are plain bits.
+                let flags = unsafe { s.Anonymous1.AllFlags };
+                out.push(Cpu {
+                    cpu: s.Group as usize * BITS + s.LogicalProcessorIndex as usize,
+                    id: s.Id,
+                    core: (s.Group, s.CoreIndex),
+                    node: s.NumaNodeIndex as u32,
+                    // Note: bit 1 is allocated and bit 2 is allocated to this process.
+                    ours: flags & 0b110 != 0b010,
+                });
+            }
+            out
+        })
+    }
+}
+
+#[cfg(not(windows))]
 /// Parse a Linux-style cpulist string: `"0-3,8,12-15"` → `[0,1,2,3,8,12,13,14,15]`.
 /// Used for both `/sys/.../online` (where the values are node ids) and
 /// `/sys/.../nodeN/cpulist` (where they are CPU ids).
@@ -260,6 +426,7 @@ fn parse_cpulist(s: &str) -> Result<Vec<usize>, String> {
 mod tests {
     use super::*;
 
+    #[cfg(not(windows))]
     #[test]
     fn cpulist_parses_ranges_and_singletons() {
         assert_eq!(parse_cpulist("0-3").unwrap(), vec![0, 1, 2, 3]);

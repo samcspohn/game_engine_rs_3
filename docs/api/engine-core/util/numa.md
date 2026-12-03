@@ -12,6 +12,7 @@ pub struct NumaNode
 pub struct NumaTopology
 impl NumaTopology
   pub fn detect() -> io::Result<Self>
+  pub fn detect() -> io::Result<Self>
   pub fn single_node(cpus: Vec<usize>) -> Self
   pub fn nodes(&self) -> &[NumaNode]
   pub fn num_nodes(&self) -> usize
@@ -20,9 +21,15 @@ impl NumaTopology
   pub fn gpu_numa_node() -> Option<u32>
   pub fn gpu_numa_node() -> Option<u32>
   pub fn restrict_affinity_to(cpus: &[usize]) -> io::Result<()>
+  pub fn restrict_affinity_to(cpus: &[usize]) -> io::Result<()>
   pub fn restrict_affinity_to(_cpus: &[usize]) -> io::Result<()>
-  pub fn threads_per_core() -> usize
   pub fn cores_first(cpus: &mut [usize])
+  pub fn cores(cpus: &[usize]) -> usize
   pub fn current_affinity() -> io::Result<Vec<usize>>
   pub fn current_affinity() -> io::Result<Vec<usize>>
+  pub fn current_affinity() -> io::Result<Vec<usize>>
+pub const BITS: usize = usize::BITS as usize;
+pub struct Cpu
+  pub cpu: usize, pub id: u32, pub core: (u16, u8), pub node: u32, pub ours: bool
+pub fn cpus() -> &'static [Cpu]
 ```

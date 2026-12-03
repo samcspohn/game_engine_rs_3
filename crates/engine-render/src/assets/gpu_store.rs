@@ -29,8 +29,8 @@ use engine_core::mesh::Mesh;
 use vulkano::{
     buffer::{Buffer, BufferContents, BufferCreateInfo, BufferUsage, Subbuffer},
     command_buffer::{
-        allocator::StandardCommandBufferAllocator, AutoCommandBufferBuilder, CommandBufferUsage,
-        CopyBufferInfo,
+        AutoCommandBufferBuilder, CommandBufferUsage, CopyBufferInfo,
+        allocator::StandardCommandBufferAllocator,
     },
     device::Queue,
     memory::allocator::{AllocationCreateInfo, MemoryTypeFilter, StandardMemoryAllocator},

@@ -28,10 +28,10 @@
   reaches, see the physics note
 - physics: `native` creeps on a still base, so an 8-box stack on a sleeping
   bottom leans 3.2 cm, failing its 3 cm test
-- physics: `avbd`'s 8-box stack sinks its bottom box 1.4 cm, failing its 1 cm
+- physics: `avbd`'s 8-box stack sinks its bottom box 1.05 cm, failing its 1 cm
   test
-- physics: `avbd`'s sliding friction is weak, so a box sent at 7.6 m/s over a
-  slab slides 11.4 m against the 5.9 m μ = 0.5 allows
+- physics: one box in 1M fell through the floor in `avbd`, at step 480 of a
+  1,024-pile drop
 - physics: pair search takes 12 ms more on the 1M bench's `--terrain`, from
   walking the mesh's triangle tree once per body
 - physics: `avbd` ignores restitution, so nothing bounces
@@ -64,3 +64,7 @@
 - no asset cooking: no transcode, pre-bake or pack file
 - no PhysX physics backend yet
 - no physics queries (raycasts), joints or collision events
+- Windows doesn't find the GPU's NUMA node, so `ENGINE_GPU_NODE_AFFINITY=1`
+  does nothing there
+- engine-render doesn't build on Windows, because `debug_input` uses Unix
+  sockets

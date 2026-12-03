@@ -214,7 +214,7 @@ fn show_cursor(p: Vec2) {
 }
 
 fn new_cursor(ui: &mut ui::UiCore) -> ui::NodeId {
-    use ui::style::{px, LengthPercentageAuto, Position, Rect, Size, Style, TaffyAuto};
+    use ui::style::{LengthPercentageAuto, Position, Rect, Size, Style, TaffyAuto, px};
     let root = ui.root();
     // No `set_events`, so it is inert to the hit walk it exists to explain.
     let n = ui.node(

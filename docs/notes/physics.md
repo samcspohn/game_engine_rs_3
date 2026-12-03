@@ -18,8 +18,9 @@ another solver) are built today.
   after every component's `update`
   ([frame-loop](frame-loop.md#adding-a-step)).
 - **The backend list** in `backend.rs`. Built-in engines come first, then any
-  a crate adds with `physics::register(name, make)`. `ENGINE_PHYSICS=<name>`
-  picks one for every world made after it is read. An unknown name panics
+  a crate adds with `physics::register(name, make)`. The first, `avbd`, is the
+  default, ahead of `native` and rapier. `ENGINE_PHYSICS=<name>` picks
+  another for every world made after it is read. An unknown name panics
   with the list. It never runs some other backend in its place.
 
 ## Why the trait is batch-shaped
@@ -366,11 +367,11 @@ Smaller chunks were no faster, and every larger chunk tried was slower at
 every pile size. The pool's default grain of 256 was too coarse to steal
 from, so a thread steals 8 constraints, 64 bodies or 16 leaves at a time.
 
-`ENGINE_PHYSICS_THREADS` caps the recruits. It defaults to one thread per
-core, so 64 on this machine. The lowest 1/8 of them is left to the frame (see
-Time). The table below was measured before the pool
-pinned its threads, when a core's second thread made every pile slower. In
-the bench on one node, the settled pile takes this long:
+`ENGINE_PHYSICS_THREADS` caps the recruits. It defaults to the whole pool,
+which is itself one thread per core by default, so 128 on this machine. The
+lowest 1/8 of them is left to the frame (see Time). The table below was
+measured before the pool pinned its threads, when a core's second thread made
+every pile slower. In the bench on one node, the settled pile takes this long:
 
 | Bodies | 16 threads | 32 | 64 | 96 | 127 |
 |---|---|---|---|---|---|
@@ -518,8 +519,11 @@ thread per core gets that layout on both sockets. With every thread count
 left at its default, a 256-thread pool settles at 288 ms, against 337 ms for
 node 0's 128.
 
-The bench isn't confined to one socket the way the engine is, and memory
-shared across the two sockets made it scale badly. Run it under `numactl
+The engine used to confine itself to the GPU's socket, and the bench never
+did. Memory shared across the two sockets made the bench scale badly then.
+Now neither is confined by default (`ENGINE_GPU_NODE_AFFINITY=1` turns it back
+on in the engine), and the bench defaults to one thread per core as the
+engine does. Run it under `numactl
 --cpunodebind=0 --membind=0` to compare. Its `settled` column is the mean of
 the last quarter of the steps, once the pile has landed and contacts peak.
 
@@ -768,6 +772,36 @@ step per frame with 6 iterations and no substeps.
   So a contact ends up hard without ever being a stiff spring.
 - **Linear errors.** A contact's error is linearized once at the start of
   the step, so iterations don't rerun the collision test.
+- **Starting stiffness.** A contact's stiffness never starts below the
+  lighter body's mass over the step squared, the stiffness that moves the
+  body halfway to holding the contact in one Newton step. From `K_MIN`, a
+  new contact took most of the 6 iterations to stiffen. So a box landing on
+  a column sank in and skidded off, and the columns of a dropped pile fell
+  at once, where `native` kept them standing for seconds. A contact that
+  ramped up within one step also threw boxes. At 1M boxes in 1,024 piles,
+  one reached 95 m and about 50 fell through the floor.
+
+  | 1M boxes, 1,024 piles | from `K_MIN` | from mass | `native` |
+  |---|---|---|---|
+  | above 1.2 m at 5 s | 404k | 464k | 523k |
+  | above 1.2 m settled | 401k | 444k | 415k |
+  | highest at 5 s | 95 m | 9.2 m | 9.5 m |
+  | below the floor at 20 s | about 50 | 1 | 0 |
+  | awake at step 200 | 245k | 167k | |
+  | settled bench step | 61 ms | 21 ms | |
+
+  More iterations now help, where before they made it worse. On one pile,
+  874 of 1,000 boxes stand at 2.5 s with 24 iterations, against 899 in
+  `native`. Before, 24 iterations threw 895 of the boxes.
+- **Sliding friction.** It also fixed a 1 kg box sliding twice as far as
+  friction allows, 11.8 m against 5.9 m, which
+  `a_sliding_box_stops_where_friction_says` checks. A contact that stuck
+  for one iteration had grown much stiffer than the box's mass. So each
+  step took only a fraction of friction's slowing. Weighting a sliding
+  contact's tangent stiffness by how much its force was cut also fixed the
+  slide. But it shrank the Newton step's stiffness while the force stayed
+  at its bound, so 24 iterations threw the pile apart, and together with
+  the starting stiffness it braked a slide to 4.3 m. So it was dropped.
 - **An open contact** adds only the stiffness that cancels its force, as in
   the paper's equation 14. Leaving it out let a resting body fall freely in
   every other iteration, and a capsule sank through the ground.

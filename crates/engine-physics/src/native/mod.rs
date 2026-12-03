@@ -1215,6 +1215,27 @@ mod tests {
     }
 
     #[test]
+    fn a_sliding_box_stops_where_friction_says() {
+        let _lock = lock();
+        for (name, mut w) in solvers() {
+            ground(&mut w);
+            w.insert(
+                0,
+                &desc(BodyKind::Dynamic, Vec3::new(-15.0, 0.5, 0.0), cube(0.5)),
+            );
+            let i = w.index_of(0).unwrap();
+            w.bodies[i].velocity = Vec3::X * 7.6;
+            run(&mut w, 120);
+            // Note: friction 0.5 stops it after v² / 2μg.
+            let (slid, want) = (pose(&w, 0).0.x + 15.0, 7.6f32.powi(2) / (2.0 * 0.5 * 9.81));
+            assert!(
+                (slid / want - 0.975).abs() < 0.075,
+                "{name}: slid {slid} m, not {want}"
+            );
+        }
+    }
+
+    #[test]
     fn a_stack_of_boxes_stands_and_falls_asleep() {
         let _lock = lock();
         for (name, mut w) in solvers() {

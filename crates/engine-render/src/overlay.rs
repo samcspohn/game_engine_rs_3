@@ -30,7 +30,10 @@ use vulkano::{
     device::Device,
     memory::allocator::{AllocationCreateInfo, MemoryTypeFilter, StandardMemoryAllocator},
     pipeline::{
+        DynamicState, GraphicsPipeline, Pipeline, PipelineBindPoint, PipelineLayout,
+        PipelineShaderStageCreateInfo,
         graphics::{
+            GraphicsPipelineCreateInfo,
             color_blend::{
                 AttachmentBlend, BlendFactor, ColorBlendAttachmentState, ColorBlendState,
             },
@@ -41,18 +44,15 @@ use vulkano::{
             subpass::{PipelineRenderingCreateInfo, PipelineSubpassType},
             vertex_input::{Vertex, VertexDefinition, VertexInputState},
             viewport::{Viewport, ViewportState},
-            GraphicsPipelineCreateInfo,
         },
         layout::PipelineDescriptorSetLayoutCreateInfo,
-        DynamicState, GraphicsPipeline, Pipeline, PipelineBindPoint, PipelineLayout,
-        PipelineShaderStageCreateInfo,
     },
 };
 
 use vulkano::buffer::BufferContents;
 
-use crate::camera::{CameraSceneResources, CAMERA_COLOR_FORMAT, CAMERA_DEPTH_FORMAT, MAX_CAMERAS};
-use crate::{shaders, STAGING_SLOTS};
+use crate::camera::{CAMERA_COLOR_FORMAT, CAMERA_DEPTH_FORMAT, CameraSceneResources, MAX_CAMERAS};
+use crate::{STAGING_SLOTS, shaders};
 
 /// Triangles per camera per frame. The gizmo's worst case (three rotate
 /// rings at full tessellation) is under a third of this.
