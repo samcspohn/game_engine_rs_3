@@ -7,6 +7,7 @@ mod avbd;
 mod bvh;
 mod collide;
 mod contacts;
+mod mesh;
 mod separate;
 use crate::par;
 mod shape;
@@ -84,7 +85,7 @@ struct Body {
 impl Body {
     fn placed(&self, sub: usize) -> Placed {
         Placed {
-            shape: self.shapes[sub].shape,
+            shape: self.shapes[sub].shape.clone(),
             center: self.position,
             rotation: self.rotation,
         }
@@ -164,8 +165,8 @@ impl Pair {
     /// The pair's box test input, when both shapes are boxes.
     fn boxes(&self, bodies: &[Body]) -> Option<BoxPair> {
         let (a, b) = (&bodies[self.a], &bodies[self.b]);
-        let (Shape::Cuboid { half_extents: ha }, Shape::Cuboid { half_extents: hb }) =
-            (a.shapes[self.sa].shape, b.shapes[self.sb].shape)
+        let (&Shape::Cuboid { half_extents: ha }, &Shape::Cuboid { half_extents: hb }) =
+            (&a.shapes[self.sa].shape, &b.shapes[self.sb].shape)
         else {
             return None;
         };
@@ -664,6 +665,9 @@ impl Native {
                 separate::separate(&boxes, &mut sats);
                 let mut sats = sats.iter();
                 for p in &pairs {
+                    if this.mesh_contacts(p, out) {
+                        continue;
+                    }
                     let (a, b) = (this.bodies[p.a].placed(p.sa), this.bodies[p.b].placed(p.sb));
                     let m = match p.boxes(&this.bodies) {
                         Some(q) => collide::box_contact(
@@ -676,7 +680,7 @@ impl Native {
                         ),
                         None => collide::collide(&a, &b, p.speculative),
                     };
-                    out.extend(this.contact_of(p, &m));
+                    out.extend(this.contact_of(p, 0, &m));
                 }
             }
         });
@@ -746,8 +750,32 @@ impl Native {
         })
     }
 
+    /// Each touching triangle's contact when one of the pair's shapes is a mesh. False when neither is.
+    fn mesh_contacts(&self, p: &Pair, out: &mut Vec<Contact>) -> bool {
+        let (a, b) = (&self.bodies[p.a], &self.bodies[p.b]);
+        let (mesh, body, (other, s), flip) = match (&a.shapes[p.sa].mesh, &b.shapes[p.sb].mesh) {
+            (Some(m), _) => (m, a, (b, p.sb), false),
+            (_, Some(m)) => (m, b, (a, p.sa), true),
+            _ => return false,
+        };
+        let near = other.shapes[s].aabb(other.position, other.rotation);
+        let pose = (body.position, body.rotation);
+        mesh.touch(
+            pose,
+            &other.placed(s),
+            near,
+            p.speculative,
+            |triangle, m| {
+                let m = if flip { m.flip() } else { m };
+                out.extend(self.contact_of(p, triangle, &m));
+            },
+        );
+        true
+    }
+
     /// The contact of a pair whose shapes were tested into `m`, if they touch.
-    fn contact_of(&self, p: &Pair, m: &Manifold) -> Option<Contact> {
+    /// `part` is the mesh triangle it is with, or 0.
+    fn contact_of(&self, p: &Pair, part: u32, m: &Manifold) -> Option<Contact> {
         if m.count == 0 {
             return None;
         }
@@ -761,7 +789,7 @@ impl Native {
             ..
         } = *p;
         let (a, b) = (&self.bodies[ia], &self.bodies[ib]);
-        let key = pair_key(a, sa, b, sb);
+        let key = pair_key(a, sa, b, sb) | (part as u128) << 80;
         let (ca, cb) = (&a.shapes[sa], &b.shapes[sb]);
         let mut c = Contact {
             key,
@@ -778,7 +806,8 @@ impl Native {
             rolling_penalty: 0.0,
         };
         let to_local = a.rotation.inverse();
-        let near = (0.1 * a.extent).max(0.01).powi(2);
+        // Note: the smaller body sets it, or every point of a box on a wide ground matches the first.
+        let near = (0.1 * a.extent.min(b.extent)).max(0.01).powi(2);
         let warm = self.warm.get(key, x, y);
         if let Some(w) = warm {
             (c.rolling_impulse, c.rolling_penalty) = w.rolling;
@@ -959,6 +988,14 @@ impl PhysicsBackend for Native {
     fn insert(&mut self, key: u32, desc: &BodyDesc) {
         self.remove(key);
         assert!(desc.shapes.len() <= 4, "a body has at most 4 shapes");
+        let mesh = desc
+            .shapes
+            .iter()
+            .any(|s| matches!(s.shape, Shape::Mesh(_)));
+        assert!(
+            !mesh || desc.kind != BodyKind::Dynamic,
+            "a dynamic body can't have a mesh"
+        );
         let shapes: Vec<Collider> = desc.shapes.iter().map(Collider::new).collect();
         let (mass, inertia) = shapes
             .iter()
@@ -1281,6 +1318,120 @@ mod tests {
             let (c, b) = (pose(&w, 1).0, pose(&w, 2).0);
             assert!((c.y - 0.25).abs() < 0.02, "{name}: capsule at {c}");
             assert!((b.y - 0.5).abs() < 0.02, "{name}: ball at {b}");
+        }
+    }
+
+    /// A flat grid of `n` by `n` squares, 2 m wide, each cut in two triangles.
+    fn grid(n: u32) -> Shape {
+        let at = |i: u32, j: u32| {
+            Vec3::new(i as f32 - n as f32 * 0.5, 0.0, j as f32 - n as f32 * 0.5) * 2.0
+        };
+        let vertices = (0..=n)
+            .flat_map(|i| (0..=n).map(move |j| at(i, j)))
+            .collect();
+        let corner = |i: u32, j: u32| i * (n + 1) + j;
+        let square = |(i, j): (u32, u32)| {
+            let (a, b, c, d) = (
+                corner(i, j),
+                corner(i + 1, j),
+                corner(i + 1, j + 1),
+                corner(i, j + 1),
+            );
+            [[a, d, c], [a, c, b]]
+        };
+        let squares = (0..n).flat_map(|i| (0..n).map(move |j| (i, j)));
+        let triangles = squares.flat_map(square).collect();
+        Shape::Mesh(std::sync::Arc::new(crate::backend::TriMesh {
+            vertices,
+            triangles,
+        }))
+    }
+
+    #[test]
+    fn shapes_rest_on_a_mesh_and_roll_down_a_tilted_one() {
+        let _lock = lock();
+        for (name, mut w) in solvers() {
+            w.insert(100, &desc(BodyKind::Fixed, Vec3::ZERO, grid(10)));
+            let mut tilted = desc(BodyKind::Fixed, Vec3::new(40.0, 0.0, 0.0), grid(10));
+            tilted.rotation = Quat::from_rotation_z(0.2);
+            w.insert(101, &tilted);
+            let mut b = desc(BodyKind::Dynamic, Vec3::new(1.0, 2.0, 1.0), cube(0.5));
+            b.rotation = Quat::from_rotation_x(0.4) * Quat::from_rotation_y(0.3);
+            w.insert(1, &b);
+            let lying = Shape::Capsule {
+                half_height: 0.5,
+                radius: 0.25,
+            };
+            let mut capsule = desc(BodyKind::Dynamic, Vec3::new(-3.0, 1.0, 0.0), lying);
+            capsule.rotation = Quat::from_rotation_y(0.5) * Quat::from_rotation_z(1.5);
+            w.insert(2, &capsule);
+            let ball = Shape::Ball { radius: 0.5 };
+            w.insert(
+                3,
+                &desc(BodyKind::Dynamic, Vec3::new(0.0, 2.0, -3.0), ball.clone()),
+            );
+            w.insert(4, &desc(BodyKind::Dynamic, Vec3::new(40.0, 0.6, 0.0), ball));
+            run(&mut w, 60);
+            let rolled = pose(&w, 4).0;
+            let above = (Quat::from_rotation_z(-0.2) * (rolled - Vec3::new(40.0, 0.0, 0.0))).y;
+            assert!(
+                rolled.x < 38.0 && (above - 0.5).abs() < 0.02,
+                "{name}: ball on the slope at {rolled}"
+            );
+            run(&mut w, 240);
+            for (k, want) in [(1, 0.5), (2, 0.25), (3, 0.5)] {
+                let p = pose(&w, k).0;
+                assert!((p.y - want).abs() < 0.02, "{name}: body {k} at {p}");
+                assert!(
+                    w.bodies[w.index_of(k).unwrap()].asleep(),
+                    "{name}: body {k} stays awake"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn shapes_slide_and_roll_over_a_mesh_without_catching_on_its_seams() {
+        let _lock = lock();
+        for (name, mut w) in solvers() {
+            w.insert(100, &desc(BodyKind::Fixed, Vec3::ZERO, grid(16)));
+            let lying = Shape::Capsule {
+                half_height: 0.5,
+                radius: 0.25,
+            };
+            let turn = Quat::from_rotation_z(std::f32::consts::FRAC_PI_2);
+            let ball = Shape::Ball { radius: 0.5 };
+            let start = [
+                (cube(0.5), Quat::from_rotation_y(0.3), -10.0, 0.5),
+                (lying, turn, -4.0, 0.25),
+                (ball, Quat::IDENTITY, 2.0, 0.5),
+            ];
+            // Note: diagonal, so they cross the grid's edges and its squares' diagonals.
+            let v = Vec3::new(7.0, 0.0, 3.0);
+            for (k, (shape, rotation, z, h)) in start.iter().cloned().enumerate() {
+                let mut d = desc(BodyKind::Dynamic, Vec3::new(-12.0, h, z), shape);
+                d.rotation = rotation;
+                w.insert(k as u32, &d);
+                let i = w.index_of(k as u32).unwrap();
+                let b = &mut w.bodies[i];
+                b.velocity = if k == 2 { v * 0.45 } else { v };
+                b.spin = Vec3::Y.cross(b.velocity) / h * f32::from(k == 2);
+            }
+            let mut hop = [0.0f32; 3];
+            for _ in 0..240 {
+                run(&mut w, 1);
+                for (k, (.., h)) in start.iter().enumerate() {
+                    hop[k] = hop[k].max((pose(&w, k as u32).0.y - h).abs());
+                }
+            }
+            assert!(hop.iter().all(|&y| y < 0.02), "{name}: hopped {hop:?}");
+            // Note: friction alone stops a slide no sooner than v² / 2μg.
+            let least = 0.9 * v.length_squared() / (2.0 * 0.5 * 9.81);
+            for k in 0..2 {
+                let (moved, z) = (pose(&w, k).0, start[k as usize].2);
+                let slid = (moved - Vec3::new(-12.0, moved.y, z)).length();
+                assert!(slid > least, "{name}: body {k} caught after {slid} m");
+            }
         }
     }
 

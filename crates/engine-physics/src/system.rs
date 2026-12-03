@@ -1,22 +1,42 @@
 //! The per-world [`System`] that steps a backend in a background task and writes poses back.
 //! See docs/notes/physics.md#time.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use engine_core::asset::{self, MeshSlot};
 use engine_core::transform::TransformHierarchy;
 use engine_core::util::parallel::global;
-use engine_core::{Entity, System, World};
+use engine_core::{Entity, MeshId, System, World, worlds};
 use glam::{Quat, Vec3};
 
 use crate::backend::{self, BodyDesc, BodyKind, PhysicsBackend, ShapeDesc};
-use crate::components::{BoxCollider, CapsuleCollider, Collider, RigidBody, SphereCollider};
+use crate::components::{
+    BoxCollider, CapsuleCollider, Collider, MeshCollider, RigidBody, SphereCollider, Triangles,
+};
 use crate::par;
 
 pub const STEP: f32 = 1.0 / 24.0;
 const TRACE_EVERY: Duration = Duration::from_secs(2);
+
+/// When each step of the last second was written back.
+static STEPS: parking_lot::Mutex<VecDeque<Instant>> = parking_lot::Mutex::new(VecDeque::new());
+
+/// Steps written back over the last second of real time.
+/// Note: counts every world's steps, so it reads for one world only when one world has physics.
+pub fn steps_per_second() -> f32 {
+    let mut steps = STEPS.lock();
+    let now = Instant::now();
+    while steps
+        .front()
+        .is_some_and(|&t| now - t > Duration::from_secs(1))
+    {
+        steps.pop_front();
+    }
+    steps.len() as f32
+}
 
 pub struct Physics {
     name: &'static str,
@@ -28,6 +48,8 @@ pub struct Physics {
     /// Keys removed since the running job started, whose poses in its results belong to no body now.
     gone: BTreeSet<u32>,
     kinematic: BTreeSet<u32>,
+    /// Bodies built without their `MeshCollider`'s mesh, which is still loading.
+    loading: Vec<(u32, MeshId)>,
     pending: f32,
     /// The newest finished poses, and where each body was before them.
     to: Vec<(u32, Vec3, Quat)>,
@@ -120,6 +142,7 @@ impl Physics {
             changes: Vec::new(),
             gone: BTreeSet::new(),
             kinematic: BTreeSet::new(),
+            loading: Vec::new(),
             pending: 0.0,
             to: Vec::new(),
             from: Vec::new(),
@@ -243,7 +266,7 @@ pub(crate) fn sync(world: &mut World, e: Entity) {
     if !world.simulating() {
         return;
     }
-    let body = describe(world, e);
+    let (body, loading) = describe(world, e);
     if world.system_mut::<Physics>().is_none() {
         let Some(b) = body.as_ref().and(backend::selected()) else {
             return;
@@ -252,6 +275,8 @@ pub(crate) fn sync(world: &mut World, e: Entity) {
     }
     let physics = world.system_mut::<Physics>().unwrap();
     physics.kinematic.remove(&e.id);
+    physics.loading.retain(|l| l.0 != e.id);
+    physics.loading.extend(loading.map(|m| (e.id, m)));
     match body {
         Some(body) => {
             if body.kind == BodyKind::Kinematic {
@@ -267,8 +292,11 @@ pub(crate) fn sync(world: &mut World, e: Entity) {
     physics.forget(e.id);
 }
 
-fn describe(world: &World, e: Entity) -> Option<BodyDesc> {
-    let t = world.hierarchy().get_transform(e.id)?;
+/// Also returns the mesh of a `MeshCollider` still loading, which the body is built without.
+fn describe(world: &World, e: Entity) -> (Option<BodyDesc>, Option<MeshId>) {
+    let Some(t) = world.hierarchy().get_transform(e.id) else {
+        return (None, None);
+    };
     let g = t.lock();
     let scale = g.get_global_scale();
     let mut shapes = Vec::new();
@@ -278,21 +306,37 @@ fn describe(world: &World, e: Entity) -> Option<BodyDesc> {
     let rb = world
         .get_component::<RigidBody>(e)
         .map(|r| r.lock().clone());
-    if rb.is_none() && shapes.is_empty() {
-        return None;
-    }
     let rb_kind = |r: &RigidBody| match r.kinematic {
         true => BodyKind::Kinematic,
         false => BodyKind::Dynamic,
     };
-    Some(BodyDesc {
-        kind: rb.as_ref().map_or(BodyKind::Fixed, rb_kind),
+    let kind = rb.as_ref().map_or(BodyKind::Fixed, rb_kind);
+    let mut loading = None;
+    if let Some(c) = world.get_component::<MeshCollider>(e) {
+        let c = c.lock();
+        match kind {
+            BodyKind::Dynamic => {
+                eprintln!("MeshCollider: a dynamic body can't have one, so it is left out")
+            }
+            _ => match c.triangles(scale) {
+                Triangles::Ready(s) => shapes.push(s),
+                Triangles::Loading => loading = Some(c.mesh),
+                Triangles::Missing => {}
+            },
+        }
+    }
+    if rb.is_none() && shapes.is_empty() && loading.is_none() {
+        return (None, None);
+    }
+    let body = BodyDesc {
+        kind,
         position: g.get_global_position(),
         rotation: g.get_global_rotation(),
         linear_damping: rb.as_ref().map_or(0.0, |r| r.linear_damping),
         angular_damping: rb.as_ref().map_or(0.0, |r| r.angular_damping),
         shapes,
-    })
+    };
+    (Some(body), loading)
 }
 
 fn shape<C: Collider>(world: &World, e: Entity, scale: Vec3, out: &mut Vec<ShapeDesc>) {
@@ -365,6 +409,16 @@ const WRITES: par::Work = par::Work {
 impl System for Physics {
     /// Blends between the two newest finished steps, and starts the next job once the last one is done.
     fn step(&mut self, world: &World, dt: f32) {
+        if !self.loading.is_empty() {
+            let reg = asset::global().lock();
+            let done = |l: &mut (u32, MeshId)| reg.redirect_of(l.1) != MeshSlot::PLACEHOLDER;
+            let loaded: Vec<_> = self.loading.extract_if(.., done).collect();
+            drop(reg);
+            let handle = worlds::world(world.id()).expect("a stepping world is registered");
+            for (e, _) in loaded {
+                handle.mutate(move |w| sync(w, Entity::new(e)));
+            }
+        }
         // Note: a job takes one step, so time owed past that is dropped rather than caught up.
         self.pending = (self.pending + dt).min(STEP);
         self.since += dt;
@@ -381,6 +435,11 @@ impl System for Physics {
             (j.backend.len(), j.steps, j.took, phases)
         });
         drop(job);
+        if let Some(&(_, steps, ..)) = taken.as_ref() {
+            STEPS
+                .lock()
+                .extend(std::iter::repeat_n(start, steps as usize));
+        }
         self.blend(h, dt);
         if let (Some(trace), Some((bodies, steps, took, phases))) = (&mut self.trace, taken) {
             add_phases(&mut trace.phases, phases);

@@ -358,12 +358,16 @@ impl UiDemo {
         ui.every(panel, 10.0, move |ui, _| {
             let screen = stats::screen();
             let prims = ui.prim_count();
-            let fps = stats::fps();
+            let fps = format!(
+                "{:.0} fps   {:.0} physics fps",
+                stats::fps(),
+                engine::physics::steps_per_second()
+            );
             let text = match detail.selected(ui) {
-                0 => format!("{fps:.0} fps"),
-                1 => format!("{fps:.0} fps   {prims} primitives"),
+                0 => fps,
+                1 => format!("{fps}   {prims} primitives"),
                 _ => format!(
-                    "{fps:.0} fps   {prims} primitives   {}x{}",
+                    "{fps}   {prims} primitives   {}x{}",
                     screen[0] as u32, screen[1] as u32
                 ),
             };

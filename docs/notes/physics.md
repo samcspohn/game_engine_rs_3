@@ -8,7 +8,8 @@ another solver) are built today.
 ## The pieces
 
 - **Components** a scene authors: `RigidBody`, and `BoxCollider`,
-  `SphereCollider`, `CapsuleCollider`, each with a nested `Surface` (friction,
+  `SphereCollider`, `CapsuleCollider` and `MeshCollider` (see [Triangle
+  meshes](#triangle-meshes)), each with a nested `Surface` (friction,
   restitution, density, rolling resistance). A collider with no `RigidBody` is
   a fixed body, the same rule Unity uses. That rule exists because the value
   model has no enums yet. A body kind would otherwise be an enum field.
@@ -127,6 +128,56 @@ It follows Box2D v3.
 - **Rapier** has no rolling resistance on its colliders, so it ignores the
   setting.
 
+## Triangle meshes
+
+A `MeshCollider` collides with a mesh asset's triangles. It holds the same
+`MeshId` a `MeshRenderer` draws, so a body collides with what it shows.
+test-game's `--terrain` builds its hills in code, registers them with
+`AssetRegistry::request` on a made-up path and `resolve`, and gives that one
+id to both components.
+
+- **Fixed or kinematic only.** A mesh is a hollow surface with no mass. A
+  `MeshCollider` on a dynamic body is reported and left out, and a backend's
+  `insert` panics on one.
+- **A mesh still loading.** The body is built without it, and `Physics`
+  builds the body again once the mesh resolves. A mesh that failed to load
+  is reported.
+- **Scale** is applied to the vertices, so a non-uniform scale is exact.
+- **Both sides** of a triangle collide, so a mesh needs no winding.
+- **`native`** gives the whole mesh one leaf in the resting tree. A pair with
+  it walks the mesh's own tree of triangles with the other shape's box,
+  turned into the mesh's frame. Each triangle it meets is tested on its
+  own and makes its own contact, keyed by its index so the warm start
+  matches it next step.
+  - A ball takes the closest point on the triangle.
+  - A capsule takes the closest points of its segment and the triangle, and
+    clips its segment to the triangle when it lies flat, for two points.
+  - A box tries 13 separating axes: the triangle's face, the box's 3 faces
+    and 9 edge pairs. It then clips the box's face to the triangle, the
+    triangle to the box's face, or meets two edges, with the same tie rules
+    as two boxes.
+- **Shared edges.** Each triangle tests alone, so near a seam it can find a
+  normal that points sideways out of its edge, toward a body that sits on
+  the neighbour. On a flat or gently bending surface that normal is a wall
+  that isn't there. A sliding box hopped 0.4 m and stopped after half its
+  slide, and a sliding capsule after 40% of it.
+  - `Mesh::new` joins vertices at the same spot and records, for each edge,
+    the far corner of the one triangle across it. An edge on the rim, or
+    one shared by 3 or more, has none. That takes 147 ms for the 820k
+    triangles of the 1M bench's terrain.
+  - A normal within 1° of the face is always kept. One that leans over an
+    edge is kept only if the edge is on the rim, or the surface bends away
+    there as seen from the body's side and the normal leans no further than
+    the neighbour's face. This is the cone of normals the edge really has,
+    as Bullet and rapier's `FIX_INTERNAL_EDGES` use.
+  - Any other normal is replaced by the face's alone, and only the part of
+    the shape over the triangle touches it. The neighbour makes the contact
+    for the rest. `shapes_slide_and_roll_over_a_mesh_without_catching_on_its_seams`
+    checks a box, capsule and ball crossing a grid diagonally.
+- **Rapier** builds a `trimesh` collider with
+  `FIX_INTERNAL_EDGES_TWO_SIDED`, its own fix for the same catch. A mesh it
+  rejects is reported and left out.
+
 ## Comparing backends
 
 - `cargo run -r -p engine-physics --example bench -- --bodies 10000` builds a
@@ -136,6 +187,11 @@ It follows Box2D v3.
   is identical for every engine.
 - `ENGINE_PHYSICS_TRACE=1` prints the step time, steps per frame and
   write-back time per world every 2 s in a running game.
+- `steps_per_second()` counts the steps written back over the last second,
+  and test-game's overlay shows it as "physics fps" beside the frame rate. It
+  reads 24 while physics keeps up and less when a step takes longer than
+  `STEP`, because time owed past one step is dropped. It sums every world, so
+  it means one world's rate only when one world has physics.
 - Both print each phase's time per step, the bench every 100 steps and the
   trace every 2 s. `native` and `avbd` time their phases, and rapier reports
   none.
@@ -147,6 +203,8 @@ It follows Box2D v3.
   test-game, swaps the boxes, and mixed takes the three in turn. The ground
   is walled in so balls can't roll off it. test-game's capsules use
   `assets/capsule/capsule.obj`, which fits `CapsuleCollider`'s default.
+- `--terrain` on either drops the bodies on generated hills, a triangle mesh
+  of 820k triangles at 1M bodies, instead of the flat ground.
 
 At 1M bodies over 300 steps, in ms per step for each 100 steps with `avbd`:
 
@@ -157,6 +215,10 @@ At 1M bodies over 300 steps, in ms per step for each 100 steps with `avbd`:
 | capsule | 185, 173, 83 | 16.7, 17.4, 10.3 | 999k, 571k, 140k |
 | mixed | 212, 175, 73 | 19.5, 19.7, 10.1 | 994k, 439k, 165k |
 
+- On `--terrain`, box is 224, 168, 75 with pair search 30, 26, 10, and
+  mixed 229, 204, 113 with pair search 30, 34, 19. Pair search costs about
+  12 ms more than on flat ground, because each body near the ground walks
+  the mesh's triangle tree.
 - Balls and capsules settle because of [rolling
   resistance](#rolling-resistance). Without it nearly every ball was still
   awake at step 300, and the body pass took 94–111 ms the whole run.
@@ -238,7 +300,8 @@ moved to 3D.
   15 separating axes, then clips a face to up to 4 points or meets two edges
   at one. Faces win near-ties so a resting box keeps the same contact from
   step to step. A capsule against a box takes the closest points, and clips
-  to the face when it lies flat.
+  to the face when it lies flat. Triangles are in [Triangle
+  meshes](#triangle-meshes).
 - **Speculative contacts.** A point is kept while its gap is under 4 × slop
   plus how far the two bodies can travel in one step. The solver lets the
   gap close but never pass zero, so a fast box stops at a surface instead of
@@ -249,7 +312,10 @@ moved to 3D.
   (5 mm) is allowed at rest, which stops resting contacts flickering. Each
   contact sinks by about that much, more under more weight.
 - **Warm starting.** Each step starts from last step's impulses. Points are
-  matched by their anchor in the first body's frame. Pairs are keyed by a
+  matched by their anchor in the first body's frame, within a tenth of the
+  smaller body's size. The larger body's size let every point of a box on a
+  wide ground match the same old point, and fixing that cut an 8-box stack's
+  lean in `native` from 1.07 m to 3.2 cm. Pairs are keyed by a
   body serial rather than its slot, so a reused slot never inherits old
   impulses. Last step's contacts are kept in the order they were found, with
   the start of each tree leaf's run. A lookup scans the runs of the pair's

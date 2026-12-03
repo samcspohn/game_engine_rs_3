@@ -11,7 +11,9 @@ pub const GRAVITY: Vec3 = Vec3::new(0.0, -9.81, 0.0);
 pub enum BodyKind
   Dynamic, Kinematic, Fixed
 pub enum Shape
-  Cuboid {, Ball {, Capsule {
+  Cuboid {, Ball {, Capsule {, Mesh(Arc<TriMesh>)
+pub struct TriMesh
+  pub vertices: Vec<Vec3>, pub triangles: Vec<[u32; 3]>
 pub struct ShapeDesc
   pub shape: Shape, pub friction: f32, pub restitution: f32, pub density: f32, pub rolling_resistance: f32
 pub struct BodyDesc
@@ -44,6 +46,13 @@ impl Default for SphereCollider
 pub struct CapsuleCollider
   pub half_height: f32, pub radius: f32, pub surface: Surface
 impl Default for CapsuleCollider
+pub struct MeshCollider
+  pub mesh: MeshId, pub surface: Surface
+impl MeshCollider
+  pub fn new(mesh: MeshId) -> Self
+impl Default for MeshCollider
+impl Clone for MeshCollider
+impl MeshCollider
 impl Collider for BoxCollider
 impl Collider for SphereCollider
 impl Collider for CapsuleCollider
@@ -53,8 +62,8 @@ impl Collider for CapsuleCollider
 
 ```rust
 pub use backend::{;
-pub use components::{BoxCollider, CapsuleCollider, RigidBody, SphereCollider, Surface};
-pub use system::{Physics, STEP};
+pub use components::{;
+pub use system::{Physics, STEP, steps_per_second};
 pub fn register_components()
 ```
 
@@ -85,6 +94,7 @@ impl PhysicsBackend for Rapier
 
 ```rust
 pub const STEP: f32 = 1.0 / 24.0;
+pub fn steps_per_second() -> f32
 pub struct Physics
 impl Drop for Finished
 impl Physics

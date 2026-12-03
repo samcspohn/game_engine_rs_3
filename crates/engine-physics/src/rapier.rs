@@ -63,13 +63,28 @@ impl PhysicsBackend for Rapier {
             .user_data(key as u128);
         let handle = self.world.insert_body(rb);
         for s in &body.shapes {
-            let collider = match s.shape {
-                Shape::Cuboid { half_extents: h } => ColliderBuilder::cuboid(h.x, h.y, h.z),
-                Shape::Ball { radius } => ColliderBuilder::ball(radius),
-                Shape::Capsule {
+            let collider = match &s.shape {
+                &Shape::Cuboid { half_extents: h } => ColliderBuilder::cuboid(h.x, h.y, h.z),
+                &Shape::Ball { radius } => ColliderBuilder::ball(radius),
+                &Shape::Capsule {
                     half_height,
                     radius,
                 } => ColliderBuilder::capsule_y(half_height, radius),
+                Shape::Mesh(t) => {
+                    let vertices = t.vertices.iter().map(|&v| vector(v)).collect();
+                    let flags = TriMeshFlags::FIX_INTERNAL_EDGES_TWO_SIDED;
+                    match ColliderBuilder::trimesh_with_flags(vertices, t.triangles.clone(), flags)
+                    {
+                        Ok(c) => c,
+                        Err(e) => {
+                            eprintln!(
+                                "rapier: a mesh of {} triangles is left out: {e}",
+                                t.triangles.len()
+                            );
+                            continue;
+                        }
+                    }
+                }
             };
             let collider = collider
                 .friction(s.friction)

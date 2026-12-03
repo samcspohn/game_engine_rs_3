@@ -2,31 +2,53 @@
 
 ## Gaps
 
-- an edit can't clear a slot: an empty asset or entity is left out, so a model's value stands
-- an empty asset inside a list is written as `""`, which a mesh reads back as "no mesh chosen"
+- an edit can't clear a slot: an empty asset or entity is left out, so a
+  model's value stands
+- an empty asset inside a list is written as `""`, which a mesh reads back as
+  "no mesh chosen"
 - edits to an anonymous entity aren't recorded for undo
 - saving names an anonymous entity `entity`, `entity1`, …
 - the inspector header keeps the old name after a rename until reselected
-- `test-game` doesn't build with `--profile editor` without the editor's env vars
+- `test-game` doesn't build with `--profile editor` without the editor's env
+  vars
 - the release `test-game` build warns about an unused import
-- a `GpuStep` can't draw yet: no per-camera scene-pass hook, which particles need
+- a `GpuStep` can't draw yet: no per-camera scene-pass hook, which particles
+  need
 
 - physics: a fixed body doesn't follow its transform when moved during play
 - physics: editing a collider during play doesn't rebuild its body
 - physics: a collider on a child entity isn't merged into its parent's body
 - physics: `rapier-parallel` runs on a rayon pool of its own, not the engine's
 - physics: `native` colors contacts on one thread
-- physics: a `native` constraint always holds 4 points, so the solver is memory-bound past 32 threads
-- physics: rapier's `moved` gathers poses on one thread, 2.8 ms at 80,000 bodies
-- physics: per-object sleep, so a jostle wakes only the sleepers the motion reaches, see the physics note
-- physics: `native` creeps on a still base, so an 8-box stack on a sleeping bottom leans 2.1 cm at a 1/60 s step and 5.9 cm at 1/30, failing its test, likely the slide that kept its piles from ever resting
+- physics: a `native` constraint always holds 4 points, so the solver is
+  memory-bound past 32 threads
+- physics: rapier's `moved` gathers poses on one thread, 2.8 ms at 80,000
+  bodies
+- physics: per-object sleep, so a jostle wakes only the sleepers the motion
+  reaches, see the physics note
+- physics: `native` creeps on a still base, so an 8-box stack on a sleeping
+  bottom leans 3.2 cm, failing its 3 cm test
+- physics: `avbd`'s 8-box stack sinks its bottom box 1.4 cm, failing its 1 cm
+  test
+- physics: `avbd`'s sliding friction is weak, so a box sent at 7.6 m/s over a
+  slab slides 11.4 m against the 5.9 m μ = 0.5 allows
+- physics: pair search takes 12 ms more on the 1M bench's `--terrain`, from
+  walking the mesh's triangle tree once per body
 - physics: `avbd` ignores restitution, so nothing bounces
-- physics: `avbd` doesn't pin sticking contact points, the paper's static friction aid
-- physics: the resting trees rebuild whole on most new sleepers while the big tree is small, 47 times in the 1M bench's first 100 steps, each scanning every body
-- physics: mixed piles take 90 ms in avbd's body pass while falling, against 65 for boxes
-- physics: try walking each leaf of a pair-search group from the lowest node that holds all the group's hits, instead of checking the group's hit list
-- physics: try walking each pair-search hit up while both children of its parent are hits too, so a group's hits form a few dense subtrees to walk instead of one list
-- physics: only `avbd`'s solve buffers sit on their team's node. Trees, pairs, coloring and sleep still use main's memory
+- physics: `avbd` doesn't pin sticking contact points, the paper's static
+  friction aid
+- physics: the resting trees rebuild whole on most new sleepers while the big
+  tree is small, 47 times in the 1M bench's first 100 steps, each scanning
+  every body
+- physics: mixed piles take 90 ms in avbd's body pass while falling, against
+  65 for boxes
+- physics: try walking each leaf of a pair-search group from the lowest node
+  that holds all the group's hits, instead of checking the group's hit list
+- physics: try walking each pair-search hit up while both children of its
+  parent are hits too, so a group's hits form a few dense subtrees to walk
+  instead of one list
+- physics: only `avbd`'s solve buffers sit on their team's node. Trees, pairs,
+  coloring and sleep still use main's memory
 
 ## Put off
 

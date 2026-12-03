@@ -205,7 +205,8 @@ see [gpu-driven rendering](docs/notes/gpu-driven-rendering.md).
 
 ## engine-physics
 
-`RigidBody` and `BoxCollider` / `SphereCollider` / `CapsuleCollider` are
+`RigidBody` and `BoxCollider` / `SphereCollider` / `CapsuleCollider` /
+`MeshCollider` (a mesh asset's triangles, for fixed and kinematic bodies) are
 components, stepped by a per-world `Physics` system through a batch-shaped
 `PhysicsBackend` trait. `ENGINE_PHYSICS` picks rapier (the default),
 `native`, the engine's own Box2D-style solver, or `avbd`, the same backend

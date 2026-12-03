@@ -5,7 +5,7 @@ use glam::{Mat3, Quat, Vec3};
 use super::SLOP;
 use crate::backend::Shape;
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(super) struct Placed {
     pub shape: Shape,
     pub center: Vec3,
@@ -22,21 +22,21 @@ pub(super) struct Manifold {
 }
 
 impl Manifold {
-    fn new(normal: Vec3) -> Self {
+    pub fn new(normal: Vec3) -> Self {
         Self {
             normal,
             ..Self::default()
         }
     }
 
-    fn push(&mut self, at: Vec3, separation: f32) {
+    pub fn push(&mut self, at: Vec3, separation: f32) {
         if self.count < 4 {
             self.points[self.count] = (at, separation);
             self.count += 1;
         }
     }
 
-    fn flip(mut self) -> Self {
+    pub fn flip(mut self) -> Self {
         self.normal = -self.normal;
         self
     }
@@ -51,6 +51,7 @@ fn rank(s: &Shape) -> u8 {
         Shape::Ball { .. } => 0,
         Shape::Capsule { .. } => 1,
         Shape::Cuboid { .. } => 2,
+        Shape::Mesh(_) => unreachable!("a mesh is tested one triangle at a time"),
     }
 }
 
@@ -60,13 +61,13 @@ pub(super) fn collide(a: &Placed, b: &Placed, speculative: f32) -> Manifold {
     if rank(&a.shape) > rank(&b.shape) {
         return collide(b, a, speculative).flip();
     }
-    match (a.shape, b.shape) {
-        (Ball { radius: ra }, Ball { radius: rb }) => {
+    match (&a.shape, &b.shape) {
+        (&Ball { radius: ra }, &Ball { radius: rb }) => {
             spheres(a.center, ra, b.center, rb, speculative)
         }
         (
-            Ball { radius: ra },
-            Capsule {
+            &Ball { radius: ra },
+            &Capsule {
                 half_height,
                 radius: rb,
             },
@@ -80,25 +81,25 @@ pub(super) fn collide(a: &Placed, b: &Placed, speculative: f32) -> Manifold {
                 speculative,
             )
         }
-        (Ball { radius }, Cuboid { half_extents }) => {
+        (&Ball { radius }, &Cuboid { half_extents }) => {
             ball_box(a.center, radius, b, half_extents, speculative)
         }
         (
-            Capsule {
+            &Capsule {
                 half_height: ha,
                 radius: ra,
             },
-            Capsule {
+            &Capsule {
                 half_height: hb,
                 radius: rb,
             },
         ) => capsules(segment(a, ha), ra, segment(b, hb), rb, speculative),
         (
-            Capsule {
+            &Capsule {
                 half_height,
                 radius,
             },
-            Cuboid { half_extents },
+            &Cuboid { half_extents },
         ) => capsule_box(
             segment(a, half_height),
             radius,
@@ -106,14 +107,14 @@ pub(super) fn collide(a: &Placed, b: &Placed, speculative: f32) -> Manifold {
             half_extents,
             speculative,
         ),
-        (Cuboid { half_extents: ha }, Cuboid { half_extents: hb }) => {
+        (&Cuboid { half_extents: ha }, &Cuboid { half_extents: hb }) => {
             boxes(a, ha, b, hb, speculative)
         }
         _ => unreachable!("pairs are sorted by rank"),
     }
 }
 
-fn segment(p: &Placed, half_height: f32) -> (Vec3, Vec3) {
+pub(super) fn segment(p: &Placed, half_height: f32) -> (Vec3, Vec3) {
     let axis = p.rotation * Vec3::Y * half_height;
     (p.center - axis, p.center + axis)
 }
@@ -128,7 +129,7 @@ fn closest_on_segment(p: Vec3, q: Vec3, x: Vec3) -> Vec3 {
 }
 
 /// The closest pair of points between segments `p1 q1` and `p2 q2`.
-fn closest_segments(p1: Vec3, q1: Vec3, p2: Vec3, q2: Vec3) -> (Vec3, Vec3) {
+pub(super) fn closest_segments(p1: Vec3, q1: Vec3, p2: Vec3, q2: Vec3) -> (Vec3, Vec3) {
     const EPS: f32 = 1e-12;
     let (d1, d2, r) = (q1 - p1, q2 - p2, p1 - p2);
     let (a, e, f) = (d1.dot(d1), d2.dot(d2), d2.dot(r));
@@ -161,7 +162,7 @@ fn closest_segments(p1: Vec3, q1: Vec3, p2: Vec3, q2: Vec3) -> (Vec3, Vec3) {
     (p1 + d1 * s, p2 + d2 * t)
 }
 
-fn max_axis(v: Vec3) -> usize {
+pub(super) fn max_axis(v: Vec3) -> usize {
     if v.x >= v.y && v.x >= v.z {
         0
     } else if v.y >= v.z {
@@ -394,15 +395,15 @@ fn capsule_face(
     m
 }
 
-type Axes = [Vec3; 3];
+pub(super) type Axes = [Vec3; 3];
 
-fn axes(q: Quat) -> Axes {
+pub(super) fn axes(q: Quat) -> Axes {
     let m = Mat3::from_quat(q);
     [m.x_axis, m.y_axis, m.z_axis]
 }
 
 /// How far a box reaches along `n` from its center.
-fn reach(u: &Axes, h: Vec3, n: Vec3) -> f32 {
+pub(super) fn reach(u: &Axes, h: Vec3, n: Vec3) -> f32 {
     h.x * u[0].dot(n).abs() + h.y * u[1].dot(n).abs() + h.z * u[2].dot(n).abs()
 }
 
@@ -572,13 +573,13 @@ fn box_edges(
 
 /// Up to 8 points, which is what clipping a quad by 4 planes can give.
 #[derive(Clone, Copy, Default)]
-struct Poly {
-    points: [Vec3; 8],
-    len: usize,
+pub(super) struct Poly {
+    pub points: [Vec3; 8],
+    pub len: usize,
 }
 
 impl Poly {
-    fn push(&mut self, p: Vec3) {
+    pub fn push(&mut self, p: Vec3) {
         if self.len < 8 {
             self.points[self.len] = p;
             self.len += 1;
@@ -586,7 +587,7 @@ impl Poly {
     }
 
     /// Keeps the part where `x · u <= offset`.
-    fn clip(&self, u: Vec3, offset: f32) -> Poly {
+    pub fn clip(&self, u: Vec3, offset: f32) -> Poly {
         let mut out = Poly::default();
         for i in 0..self.len {
             let (a, b) = (self.points[i], self.points[(i + 1) % self.len]);
@@ -650,7 +651,7 @@ fn box_face(
 }
 
 /// Keeps the deepest point and the three that span the largest area with it.
-fn reduce(found: &[(Vec3, f32)], n: Vec3) -> Manifold {
+pub(super) fn reduce(found: &[(Vec3, f32)], n: Vec3) -> Manifold {
     let mut m = Manifold::new(n);
     if found.len() <= 4 {
         for &(at, s) in found {

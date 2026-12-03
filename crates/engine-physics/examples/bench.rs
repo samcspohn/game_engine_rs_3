@@ -7,7 +7,9 @@ use std::time::{Duration, Instant};
 use clap::{Parser, ValueEnum};
 use engine_core::util::numa;
 use engine_core::util::parallel::{BackendKind, global};
-use engine_physics::{BodyDesc, BodyKind, PhysicsBackend, STEP, Shape, ShapeDesc, backends};
+use engine_physics::{
+    BodyDesc, BodyKind, PhysicsBackend, STEP, Shape, ShapeDesc, TriMesh, backends,
+};
 use glam::{Quat, Vec3};
 
 #[derive(Parser)]
@@ -24,6 +26,9 @@ struct Args {
     backend: Option<String>,
     #[arg(long, value_enum, default_value_t = Bodies::Box)]
     shape: Bodies,
+    /// Drops the bodies onto a triangle mesh of hills instead of a flat ground, as test-game's `--terrain` does.
+    #[arg(long, default_value_t = false)]
+    terrain: bool,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -67,9 +72,35 @@ fn body(kind: BodyKind, position: Vec3, shape: Shape) -> BodyDesc {
     }
 }
 
+/// How high the hills rise above and dip below 0.
+const HILLS: f32 = 4.0;
+
+/// A square of hills `2 * reach` wide, centred on the origin.
+fn hills(reach: f32) -> Shape {
+    let height = |x: f32, z: f32| {
+        let rolling = (x / 24.0).sin() * (z / 24.0).cos();
+        HILLS * (0.6 * rolling + 0.4 * ((x + z) / 11.0 + 1.3).sin())
+    };
+    let cells = ((2.0 * reach / 4.0) as u32).clamp(16, 640);
+    let at = |i: u32| i as f32 * 2.0 * reach / cells as f32 - reach;
+    let vertex = |i: u32, j: u32| Vec3::new(at(i), height(at(i), at(j)), at(j));
+    let vertices = (0..=cells).flat_map(|i| (0..=cells).map(move |j| vertex(i, j)));
+    let corner = |i: u32, j: u32| i * (cells + 1) + j;
+    let square = |(i, j): (u32, u32)| {
+        let (a, b) = (corner(i, j), corner(i + 1, j));
+        let (c, d) = (corner(i + 1, j + 1), corner(i, j + 1));
+        [[a, d, c], [a, c, b]]
+    };
+    let squares = (0..cells).flat_map(|i| (0..cells).map(move |j| (i, j)));
+    Shape::Mesh(std::sync::Arc::new(TriMesh {
+        vertices: vertices.collect(),
+        triangles: squares.flat_map(square).collect(),
+    }))
+}
+
 /// Cubes of bodies on a square grid, a little apart and slightly rotated so they do not land flat.
 /// The ground is walled in so balls cannot roll off it.
-fn build(b: &mut dyn PhysicsBackend, n: u32, piles: u32, bodies: Bodies) {
+fn build(b: &mut dyn PhysicsBackend, n: u32, piles: u32, bodies: Bodies, terrain: bool) {
     let per = n.div_ceil(piles);
     let side = (per as f32).cbrt().ceil() as u32;
     let grid = (piles as f32).sqrt().ceil() as u32;
@@ -78,10 +109,12 @@ fn build(b: &mut dyn PhysicsBackend, n: u32, piles: u32, bodies: Bodies) {
     let reach = (grid * side) as f32 * 4.0;
     let slab =
         |at: Vec3, half_extents: Vec3| body(BodyKind::Fixed, at, Shape::Cuboid { half_extents });
-    b.insert(
-        n,
-        &slab(Vec3::new(0.0, -1.0, 0.0), Vec3::new(reach, 1.0, reach)),
-    );
+    let rise = if terrain { HILLS } else { 0.0 };
+    let ground = match terrain {
+        true => body(BodyKind::Fixed, Vec3::ZERO, hills(reach)),
+        false => slab(Vec3::new(0.0, -1.0, 0.0), Vec3::new(reach, 1.0, reach)),
+    };
+    b.insert(n, &ground);
     for (k, side) in [Vec3::X, Vec3::NEG_X, Vec3::Z, Vec3::NEG_Z]
         .into_iter()
         .enumerate()
@@ -90,7 +123,7 @@ fn build(b: &mut dyn PhysicsBackend, n: u32, piles: u32, bodies: Bodies) {
         let at = side * (reach + 1.0) + Vec3::Y * 2.0;
         b.insert(
             n + 1 + k as u32,
-            &slab(at, Vec3::new(along.x, 2.0, along.z)),
+            &slab(at, Vec3::new(along.x, 2.0 + rise, along.z)),
         );
     }
     for i in 0..n {
@@ -100,7 +133,7 @@ fn build(b: &mut dyn PhysicsBackend, n: u32, piles: u32, bodies: Bodies) {
         let at = |c: u32| (c as f32 - side as f32 * 0.5) * 2.5;
         let position = Vec3::new(
             centre(pile % grid) + at(x),
-            2.0 + y as f32 * 2.5,
+            2.0 + rise + y as f32 * 2.5,
             centre(pile / grid) + at(z),
         );
         let shape = bodies.shape(i);
@@ -153,7 +186,13 @@ fn main() {
         }
         let mut b = (backend.make)();
         let t = Instant::now();
-        build(b.as_mut(), args.bodies, args.piles, args.shape);
+        build(
+            b.as_mut(),
+            args.bodies,
+            args.piles,
+            args.shape,
+            args.terrain,
+        );
         let insert = t.elapsed();
         let mut steps = Vec::with_capacity(args.steps as usize);
         let mut moved = Duration::ZERO;

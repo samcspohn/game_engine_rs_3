@@ -1,10 +1,13 @@
 //! Physics components. A collider with no `RigidBody` is a fixed body.
 
+use std::sync::Arc;
+
+use engine_core::asset::{self, MeshSlot};
 use engine_core::transform::Transform;
-use engine_core::{Component, Entity, Export, worlds};
+use engine_core::{Component, Entity, Export, MeshId, worlds};
 use glam::Vec3;
 
-use crate::backend::{Shape, ShapeDesc};
+use crate::backend::{Shape, ShapeDesc, TriMesh};
 
 #[derive(Clone, Export)]
 pub struct RigidBody {
@@ -106,6 +109,80 @@ impl Default for CapsuleCollider {
     }
 }
 
+/// The triangles of a mesh asset, for a body with no `RigidBody` or a kinematic one.
+#[derive(Export)]
+pub struct MeshCollider {
+    #[export]
+    pub mesh: MeshId,
+    #[export]
+    pub surface: Surface,
+}
+
+impl MeshCollider {
+    pub fn new(mesh: MeshId) -> Self {
+        asset::global().lock().retain(mesh);
+        Self {
+            mesh,
+            surface: Surface::default(),
+        }
+    }
+}
+
+impl Default for MeshCollider {
+    fn default() -> Self {
+        Self {
+            mesh: asset::global().lock().empty(),
+            surface: Surface::default(),
+        }
+    }
+}
+
+impl Clone for MeshCollider {
+    fn clone(&self) -> Self {
+        Self {
+            surface: self.surface.clone(),
+            ..Self::new(self.mesh)
+        }
+    }
+}
+
+/// What a `MeshCollider`'s mesh asset holds now.
+pub(crate) enum Triangles {
+    Ready(ShapeDesc),
+    /// Still loading, so the body is built again once it has loaded.
+    Loading,
+    /// No mesh chosen, or it failed to load, which is reported.
+    Missing,
+}
+
+impl MeshCollider {
+    pub(crate) fn triangles(&self, scale: Vec3) -> Triangles {
+        let reg = asset::global().lock();
+        let slot = reg.redirect_of(self.mesh);
+        let loading = slot == MeshSlot::PLACEHOLDER && reg.path_of(self.mesh).is_some();
+        match slot {
+            _ if loading => Triangles::Loading,
+            MeshSlot::PLACEHOLDER => Triangles::Missing,
+            MeshSlot::ERROR => {
+                let path = reg.path_of(self.mesh);
+                eprintln!("MeshCollider: {path:?} failed to load, so it has no triangles");
+                Triangles::Missing
+            }
+            slot => {
+                let mesh = reg.mesh(slot);
+                let vertices = mesh.vertices.iter().map(|v| v.position * scale).collect();
+                let corners = mesh.indices.chunks_exact(3);
+                let triangles = corners.map(|t| [t[0], t[1], t[2]]).collect();
+                let shape = Shape::Mesh(Arc::new(TriMesh {
+                    vertices,
+                    triangles,
+                }));
+                Triangles::Ready(desc(shape, &self.surface))
+            }
+        }
+    }
+}
+
 pub(crate) trait Collider: Component + Send + Sync + 'static {
     fn shape(&self, scale: Vec3) -> ShapeDesc;
 }
@@ -171,4 +248,10 @@ macro_rules! physics_component {
     )*};
 }
 
-physics_component!(RigidBody, BoxCollider, SphereCollider, CapsuleCollider);
+physics_component!(
+    RigidBody,
+    BoxCollider,
+    SphereCollider,
+    CapsuleCollider,
+    MeshCollider
+);

@@ -4,6 +4,7 @@
 //! engine comparisons. See
 //! docs/notes/physics.md.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use glam::{Quat, Vec3};
@@ -20,7 +21,7 @@ pub enum BodyKind {
 }
 
 /// Sizes are world-space, with the entity's scale already applied.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Shape {
     Cuboid {
         half_extents: Vec3,
@@ -33,9 +34,18 @@ pub enum Shape {
         half_height: f32,
         radius: f32,
     },
+    /// Only a fixed or kinematic body may have one.
+    Mesh(Arc<TriMesh>),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// Triangles in the body's frame. Both sides of each collide.
+#[derive(Debug, PartialEq)]
+pub struct TriMesh {
+    pub vertices: Vec<Vec3>,
+    pub triangles: Vec<[u32; 3]>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct ShapeDesc {
     pub shape: Shape,
     pub friction: f32,

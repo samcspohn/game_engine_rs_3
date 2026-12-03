@@ -14,10 +14,12 @@ mod rapier;
 mod system;
 
 pub use backend::{
-    BodyDesc, BodyKind, GRAVITY, PhysicsBackend, Shape, ShapeDesc, backends, register,
+    BodyDesc, BodyKind, GRAVITY, PhysicsBackend, Shape, ShapeDesc, TriMesh, backends, register,
 };
-pub use components::{BoxCollider, CapsuleCollider, RigidBody, SphereCollider, Surface};
-pub use system::{Physics, STEP};
+pub use components::{
+    BoxCollider, CapsuleCollider, MeshCollider, RigidBody, SphereCollider, Surface,
+};
+pub use system::{Physics, STEP, steps_per_second};
 
 pub fn register_components() {
     static ONCE: std::sync::Once = std::sync::Once::new();
@@ -27,6 +29,7 @@ pub fn register_components() {
             engine_core::ComponentType::of::<BoxCollider>(),
             engine_core::ComponentType::of::<SphereCollider>(),
             engine_core::ComponentType::of::<CapsuleCollider>(),
+            engine_core::ComponentType::of::<MeshCollider>(),
         ]);
     });
 }

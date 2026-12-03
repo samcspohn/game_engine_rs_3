@@ -34,9 +34,14 @@ impl Bvh
 
 ```rust
 impl Manifold
+  pub fn new(normal: Vec3) -> Self
+  pub fn push(&mut self, at: Vec3, separation: f32)
+  pub fn flip(mut self) -> Self
   pub fn points(&self) -> &[(Vec3, f32)]
 impl Sat
 impl Poly
+  pub fn push(&mut self, p: Vec3)
+  pub fn clip(&self, u: Vec3, offset: f32) -> Poly
 ```
 
 ### crates/engine-physics/src/native/contacts.rs
@@ -54,6 +59,16 @@ impl Contacts
   pub fn shared(&mut self) -> Writer<'_>
 impl Writer<'_>
   pub unsafe fn get(&self, i: usize) -> &mut Contact
+```
+
+### crates/engine-physics/src/native/mesh.rs
+
+```rust
+impl Mesh
+  pub fn new(t: &TriMesh) -> Self
+  pub fn aabb(&self, position: Vec3, rotation: Quat) -> Aabb
+  pub fn extent(&self) -> f32
+  pub fn touch(&self, (position, rotation): (Vec3, Quat), other: &Placed, near: Aabb, speculative: f32, mut f: impl FnMut(u32, Manifold))
 ```
 
 ### crates/engine-physics/src/native/mod.rs

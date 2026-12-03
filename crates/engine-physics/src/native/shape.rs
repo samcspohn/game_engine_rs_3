@@ -5,11 +5,12 @@ use std::f32::consts::PI;
 use glam::{Mat3, Quat, Vec3};
 
 use super::bvh::Aabb;
+use super::mesh::Mesh;
 use crate::backend::{Shape, ShapeDesc};
 
-#[derive(Clone, Copy)]
 pub(super) struct Collider {
     pub shape: Shape,
+    pub mesh: Option<Box<Mesh>>,
     pub friction: f32,
     pub restitution: f32,
     /// The rolling resistance times the radius it rolls on, as the most torque per unit of normal force.
@@ -18,35 +19,38 @@ pub(super) struct Collider {
 }
 
 /// How far the shape's surface is rounded, which a box isn't.
-fn round(shape: Shape) -> f32 {
+fn round(shape: &Shape) -> f32 {
     match shape {
-        Shape::Ball { radius } | Shape::Capsule { radius, .. } => radius,
-        Shape::Cuboid { .. } => 0.0,
+        &Shape::Ball { radius } | &Shape::Capsule { radius, .. } => radius,
+        Shape::Cuboid { .. } | Shape::Mesh(_) => 0.0,
     }
 }
 
 impl Collider {
     pub fn new(d: &ShapeDesc) -> Self {
+        let mesh = match &d.shape {
+            Shape::Mesh(t) => Some(Box::new(Mesh::new(t))),
+            _ => None,
+        };
         Self {
-            shape: d.shape,
+            shape: d.shape.clone(),
+            mesh,
             friction: d.friction,
             restitution: d.restitution,
-            rolling: d.rolling_resistance * round(d.shape),
+            rolling: d.rolling_resistance * round(&d.shape),
             density: d.density,
         }
     }
 
     pub fn aabb(&self, position: Vec3, rotation: Quat) -> Aabb {
-        let half = match self.shape {
-            Shape::Ball { radius } => Vec3::splat(radius),
-            Shape::Capsule {
+        let half = match &self.shape {
+            Shape::Mesh(_) => return self.mesh.as_ref().unwrap().aabb(position, rotation),
+            &Shape::Ball { radius } => Vec3::splat(radius),
+            &Shape::Capsule {
                 half_height,
                 radius,
             } => (rotation * Vec3::Y * half_height).abs() + radius,
-            Shape::Cuboid { half_extents: h } => {
-                let m = Mat3::from_quat(rotation);
-                m.x_axis.abs() * h.x + m.y_axis.abs() * h.y + m.z_axis.abs() * h.z
-            }
+            &Shape::Cuboid { half_extents: h } => turned(rotation, h),
         };
         Aabb::around(position, half)
     }
@@ -60,6 +64,7 @@ impl Collider {
                 radius,
             } => half_height + radius,
             Shape::Cuboid { half_extents } => half_extents.length(),
+            Shape::Mesh(_) => self.mesh.as_ref().unwrap().extent(),
         }
     }
 
@@ -88,6 +93,13 @@ impl Collider {
                 let i = Vec3::new(sq.y + sq.z, sq.x + sq.z, sq.x + sq.y) * (m / 3.0);
                 (m, i)
             }
+            Shape::Mesh(_) => (0.0, Vec3::ZERO),
         }
     }
+}
+
+/// The half size of the box around a box of half size `h` turned by `rotation`.
+pub(super) fn turned(rotation: Quat, h: Vec3) -> Vec3 {
+    let m = Mat3::from_quat(rotation);
+    m.x_axis.abs() * h.x + m.y_axis.abs() * h.y + m.z_axis.abs() * h.z
 }

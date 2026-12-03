@@ -78,6 +78,10 @@ struct Args {
     /// What the physics bodies are.
     #[arg(long, value_enum, default_value_t = PhysicsShape::Box)]
     physics_shape: PhysicsShape,
+
+    /// Drops the physics bodies onto generated hills instead of a flat ground.
+    #[arg(long, default_value_t = false)]
+    terrain: bool,
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -156,9 +160,48 @@ fn build_grid_scene(n: usize, static_scene: bool, root: &WorldHandle) {
     // root
 }
 
+/// How high the generated hills rise above and dip below 0.
+const HILLS: f32 = 4.0;
+
+fn height(x: f32, z: f32) -> f32 {
+    let rolling = (x / 24.0).sin() * (z / 24.0).cos();
+    let ridges = ((x + z) / 11.0 + 1.3).sin();
+    HILLS * (0.6 * rolling + 0.4 * ridges)
+}
+
+/// A square of hills `2 * reach` wide, centred on the origin, as a mesh asset of its own.
+fn terrain(reach: f32) -> engine::MeshId {
+    use engine::{Mesh, Vertex};
+    let cells = ((2.0 * reach / 4.0) as u32).clamp(16, 640);
+    let size = 2.0 * reach / cells as f32;
+    let at = |i: u32| i as f32 * size - reach;
+    let vertex = |i: u32, j: u32| {
+        let (x, z) = (at(i), at(j));
+        let slope = |dx: f32, dz: f32| height(x + dx, z + dz) - height(x - dx, z - dz);
+        let normal = Vec3::new(-slope(0.1, 0.0), 0.2, -slope(0.0, 0.1)).normalize();
+        Vertex::new([x, height(x, z), z], normal.into(), [x / 8.0, z / 8.0])
+    };
+    let vertices = (0..=cells)
+        .flat_map(|i| (0..=cells).map(move |j| vertex(i, j)))
+        .collect();
+    let corner = |i: u32, j: u32| i * (cells + 1) + j;
+    let square = |(i, j): (u32, u32)| {
+        let (a, b) = (corner(i, j), corner(i + 1, j));
+        let (c, d) = (corner(i + 1, j + 1), corner(i, j + 1));
+        [a, d, c, a, c, b]
+    };
+    let squares = (0..cells).flat_map(|i| (0..cells).map(move |j| (i, j)));
+    let mut mesh = Mesh::new(vertices, squares.flat_map(square).collect());
+    mesh.generate_tangents();
+    let mut reg = engine::asset::global().lock();
+    let (id, _) = reg.request(std::path::Path::new("generated/terrain"));
+    reg.resolve(id, std::sync::Arc::new(mesh));
+    id
+}
+
 /// The ground is walled in so balls cannot roll off it.
-fn build_physics_scene(n: u32, piles: u32, shape: PhysicsShape, root: &WorldHandle) {
-    use engine::physics::{BoxCollider, CapsuleCollider, RigidBody, SphereCollider};
+fn build_physics_scene(n: u32, piles: u32, shape: PhysicsShape, hills: bool, root: &WorldHandle) {
+    use engine::physics::{BoxCollider, CapsuleCollider, MeshCollider, RigidBody, SphereCollider};
     let per = n.div_ceil(piles);
     let side = (per as f32).cbrt().ceil() as u32;
     let grid = (piles as f32).sqrt().ceil() as u32;
@@ -176,12 +219,21 @@ fn build_physics_scene(n: u32, piles: u32, shape: PhysicsShape, root: &WorldHand
                 .add_component(BoxCollider::default());
         });
     };
-    slab(Vec3::new(0.0, -1.0, 0.0), Vec3::new(reach, 1.0, reach));
+    let rise = if hills { HILLS } else { 0.0 };
+    if hills {
+        let id = terrain(reach);
+        root.spawn(_Transform::default(), move |mut e| {
+            e.add_component(MeshRenderer::from_id(id))
+                .add_component(MeshCollider::new(id));
+        });
+    } else {
+        slab(Vec3::new(0.0, -1.0, 0.0), Vec3::new(reach, 1.0, reach));
+    }
     for side in [Vec3::X, Vec3::NEG_X, Vec3::Z, Vec3::NEG_Z] {
         let along = Vec3::splat(reach) - side.abs() * (reach - 1.0);
         slab(
             side * (reach + 1.0) + Vec3::Y * 2.0,
-            Vec3::new(along.x, 2.0, along.z),
+            Vec3::new(along.x, 2.0 + rise, along.z),
         );
     }
     let distance = (grid * side) as f32 * 8.0;
@@ -198,7 +250,7 @@ fn build_physics_scene(n: u32, piles: u32, shape: PhysicsShape, root: &WorldHand
         let t = _Transform {
             position: Vec3::new(
                 centre(pile % grid) + at(x),
-                2.0 + y as f32 * 3.0,
+                2.0 + rise + y as f32 * 3.0,
                 centre(pile / grid) + at(z),
             ),
             rotation: Quat::from_rotation_y(i as f32 * 0.37) * Quat::from_rotation_x(0.2),
@@ -314,7 +366,7 @@ fn main() {
     // binary show the same thing.
     match args.shapes {
         _ if let Some(n) = args.physics => {
-            build_physics_scene(n, args.piles, args.physics_shape, &root)
+            build_physics_scene(n, args.piles, args.physics_shape, args.terrain, &root)
         }
         1 => load_startup(&root),
         n => {
