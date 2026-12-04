@@ -9,8 +9,10 @@ one item you are changing, not the module to find out what exists.
 ```rust
 pub fn page_size() -> usize
 pub fn mbind_to_node(addr: *mut u8, len: usize, node: u32) -> io::Result<usize>
+pub fn advise_huge_pages(addr: *mut u8, len: usize) -> io::Result<()>
 pub fn page_residency(addr: *const u8, len: usize) -> io::Result<Vec<i32>>
 pub fn verify_residency_single_node(addr: *const u8, len: usize, expected_node: u32) -> io::Result<(usize, usize)>
+pub fn opt_out_of_balancing() -> io::Result<()>
 pub fn mbind_policy_to_node(addr: *mut u8, len: usize, node: u32) -> io::Result<usize>
 pub struct MempolicyGuard
 impl MempolicyGuard
@@ -19,6 +21,7 @@ impl Drop for MempolicyGuard
 pub struct MempolicyGuard;
 impl MempolicyGuard
   pub fn bind_to_node(_node: u32) -> io::Result<Self>
+  pub fn advise_huge_pages(_addr: *mut u8, _len: usize) -> io::Result<()>
   pub fn mbind_to_node(_addr: *mut u8, _len: usize, _node: u32) -> io::Result<usize>
   pub fn verify_residency_single_node(_addr: *const u8, _len: usize, _expected_node: u32) -> io::Result<(usize, usize)>
 ```

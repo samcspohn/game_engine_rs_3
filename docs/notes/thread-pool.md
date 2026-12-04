@@ -160,6 +160,16 @@ At 80,000 boxes in `avbd` on 128 physics threads, over 60 s:
 | Unpinned | 27.0 ms | 35–133 ms | 3–24 |
 | Workers and main pinned | 27.3 ms | 35.9 ms | 0 |
 
+A pinned pool also leaves the kernel's automatic NUMA balancing.
+`init_pinned` sets main's memory policy to `MPOL_LOCAL`, and every thread
+started after it inherits that. Pages still land where they are first
+touched. But the balancer skips a thread with its own policy, and so it stops
+unmapping pages to find out who reads them. A pinned thread already reads
+its own memory, so the balancer had nothing to fix. It still cost 80–95 ms
+about once a run, when it unmapped the 1M-key buffer of the island sort
+just before the sort wrote it. `MempolicyGuard` puts the thread back on
+`MPOL_LOCAL` when it drops, not on the default.
+
 Pinning also sped up the scenes where nothing stalled. The 1M-shape scene
 went from about 2,245 to 2,277 FPS, and 10,000 physics boxes from about
 2,500 to 5,700 FPS.

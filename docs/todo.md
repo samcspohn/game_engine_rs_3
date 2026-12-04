@@ -39,6 +39,8 @@
 - physics: `islands` on one huge pile waits once per block color per
   iteration, 1.6× the solve of `islands-async`
 - physics: `avbd` keeps 4 point places per constraint, filled or not
+- physics: `avbd`'s slowest step on one 1M pile is still 574 ms against a p95
+  of 477, cause not traced
 - physics: `islands-async` drives boxes through the floor with blocks of 128
 - physics: `avbd` doesn't pin sticking contact points, the paper's static
   friction aid

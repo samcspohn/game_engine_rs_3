@@ -650,11 +650,13 @@ own threads only. A body touching another team's is solved afterwards in one
 shared pass per color, about 3,500 of a million. Same-color bodies never
 touch, so the result is exactly the one-team solve.
 
-Each team's movers, poses, constraints and edge lists are a buffer of its
-own, kept from step to step. When one grows, `mbind` binds it to the team's
-node before anything writes it. A contact belongs to the team of its first
-solved body. A test checks with `move_pages` that every page sits on its
-team's node, and a 1M run checked up to 174,000 pages with none off.
+Each team's movers, poses, constraints and edge lists are a buffer of its own,
+kept from step to step. When one grows, it gets a new allocation, not a copy
+of the old one, at least twice the old size, with huge pages asked for when
+over 32 MB. `mbind` binds it to the team's node before anything writes it. A
+contact belongs to the team of its first solved body. A test checks with
+`move_pages` that every page sits on its team's node, and a 1M run checked up
+to 174,000 pages with none off.
 
 | 1M boxes, 1,024 piles, both sockets | Settled `avbd` step |
 |---|---|

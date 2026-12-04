@@ -135,6 +135,21 @@ pub fn mbind_to_node(addr: *mut u8, len: usize, node: u32) -> io::Result<usize> 
     Ok(aligned_len / page_size())
 }
 
+/// Asks for transparent huge pages over `[addr, addr+len)`, so touching it takes 512 times fewer faults.
+#[cfg(target_os = "linux")]
+pub fn advise_huge_pages(addr: *mut u8, len: usize) -> io::Result<()> {
+    let (aligned, aligned_len) = page_clamp(addr, len);
+    if aligned_len == 0 {
+        return Ok(());
+    }
+    // SAFETY: madvise only changes how the kernel backs pages of this range, which the caller owns.
+    let ret = unsafe { libc::madvise(aligned as *mut c_void, aligned_len, libc::MADV_HUGEPAGE) };
+    if ret != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 /// Query the resident NUMA node of every page intersecting
 /// `[addr, addr+len)`. Returns one entry per page, in order. A
 /// negative value at index `i` is the negated errno for that page
@@ -204,6 +219,57 @@ pub fn verify_residency_single_node(
 #[cfg(target_os = "linux")]
 const MPOL_DEFAULT: c_int = 0;
 
+/// Memory policy: first-touch, like `MPOL_DEFAULT`, but chosen explicitly, which the NUMA balancer leaves alone.
+#[cfg(target_os = "linux")]
+const MPOL_LOCAL: c_int = 4;
+
+/// Takes the calling thread, and every thread it starts from now on, out of the kernel's automatic NUMA balancing.
+/// Pages still land on the node that first touches them.
+/// Note: the balancer unmaps pages so their next touch faults and migrates them, which stalled one physics pass 80 ms.
+#[cfg(target_os = "linux")]
+pub fn opt_out_of_balancing() -> io::Result<()> {
+    set_mempolicy(MPOL_LOCAL)
+}
+
+/// Sets the calling thread's policy to one that takes no nodes.
+#[cfg(target_os = "linux")]
+fn set_mempolicy(mode: c_int) -> io::Result<()> {
+    // SAFETY: a null nodemask with maxnode 0 is the documented form for modes that take no nodes.
+    let ret = unsafe {
+        libc::syscall(
+            libc::SYS_set_mempolicy,
+            mode as c_long,
+            std::ptr::null::<c_void>(),
+            0 as c_long,
+        )
+    };
+    if ret != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// The calling thread's policy mode.
+#[cfg(target_os = "linux")]
+fn mempolicy() -> io::Result<c_int> {
+    let mut mode: c_int = 0;
+    // SAFETY: with no nodemask, address or flags, get_mempolicy only writes the thread's mode.
+    let ret = unsafe {
+        libc::syscall(
+            libc::SYS_get_mempolicy,
+            &mut mode as *mut c_int,
+            std::ptr::null_mut::<c_void>(),
+            0 as c_long,
+            std::ptr::null_mut::<c_void>(),
+            0 as c_long,
+        )
+    };
+    if ret != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(mode)
+}
+
 /// Set the memory policy of a virtual range to `MPOL_BIND { node }`
 /// **without** migrating existing pages.
 ///
@@ -247,7 +313,7 @@ pub fn mbind_policy_to_node(addr: *mut u8, len: usize, node: u32) -> io::Result<
 }
 
 /// RAII guard that binds the **calling thread's** future allocations
-/// to a single NUMA node, restoring `MPOL_DEFAULT` on drop.
+/// to a single NUMA node, restoring the thread's policy before it on drop.
 ///
 /// Unlike [`mbind_to_node`] (which operates on already-faulted pages
 /// of a known virtual range), this controls where *new* page faults
@@ -269,6 +335,8 @@ pub struct MempolicyGuard {
     /// True if `set_mempolicy(BIND)` actually succeeded — only then
     /// do we need to restore on drop.
     active: bool,
+    /// `MPOL_DEFAULT` or `MPOL_LOCAL`, so dropping the guard never puts the thread back into NUMA balancing.
+    restore: c_int,
 }
 
 #[cfg(target_os = "linux")]
@@ -277,6 +345,11 @@ impl MempolicyGuard {
     /// `MPOL_BIND { node }`. Errors propagate from the syscall.
     pub fn bind_to_node(node: u32) -> io::Result<Self> {
         assert!(node < 64, "MempolicyGuard: node {node} >= 64 not supported");
+        let restore = mempolicy()?;
+        assert!(
+            restore == MPOL_DEFAULT || restore == MPOL_LOCAL,
+            "MempolicyGuard: can't restore policy mode {restore}, which takes nodes"
+        );
         let nodemask: u64 = 1u64 << node;
         // SAFETY: SYS_set_mempolicy takes (mode, *nodemask, maxnode).
         // nodemask points to a stack local that outlives the call.
@@ -291,7 +364,10 @@ impl MempolicyGuard {
         if ret != 0 {
             return Err(io::Error::last_os_error());
         }
-        Ok(Self { active: true })
+        Ok(Self {
+            active: true,
+            restore,
+        })
     }
 }
 
@@ -301,27 +377,13 @@ impl Drop for MempolicyGuard {
         if !self.active {
             return;
         }
-        // Restore default. nodemask is empty (NULL pointer + maxnode 0
-        // is the documented way to clear the bound mask for
-        // MPOL_DEFAULT).
-        // SAFETY: passing a null pointer with mode = MPOL_DEFAULT is
-        // the documented "clear" form of set_mempolicy.
-        let ret = unsafe {
-            libc::syscall(
-                libc::SYS_set_mempolicy,
-                MPOL_DEFAULT as c_long,
-                std::ptr::null::<c_void>(),
-                0 as c_long,
-            )
-        };
-        if ret != 0 {
+        if let Err(e) = set_mempolicy(self.restore) {
             // Don't panic in drop. Log loudly; this leaks the bind
             // into surrounding code, which is a real bug but not
             // recoverable from inside drop.
             eprintln!(
-                "[numa-staging] MempolicyGuard drop: failed to restore \
-                 MPOL_DEFAULT (errno={})",
-                io::Error::last_os_error(),
+                "[numa-staging] MempolicyGuard drop: failed to restore policy mode {}: {e}",
+                self.restore
             );
         }
     }
@@ -339,6 +401,11 @@ impl MempolicyGuard {
     pub fn bind_to_node(_node: u32) -> io::Result<Self> {
         Err(io::Error::other("MempolicyGuard not supported on this OS"))
     }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn advise_huge_pages(_addr: *mut u8, _len: usize) -> io::Result<()> {
+    Err(io::Error::other("huge pages not supported on this OS"))
 }
 
 #[cfg(not(target_os = "linux"))]

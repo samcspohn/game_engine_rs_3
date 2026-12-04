@@ -280,8 +280,7 @@ pub(super) fn collect_into<T: Send>(
         at + p.1.len()
     });
     let parts: Vec<Mutex<Vec<T>>> = parts.into_iter().map(|p| Mutex::new(p.1)).collect();
-    out.clear();
-    out.reserve(total);
+    empty_with_room(out, total);
     {
         let spare = Shared::new(&mut out.spare_capacity_mut()[..total]);
         split(
@@ -320,8 +319,7 @@ pub(super) fn fill_into<T: Send>(
     work: Work,
     f: impl Fn(usize) -> T + Sync + Send,
 ) {
-    out.clear();
-    out.reserve(n);
+    empty_with_room(out, n);
     {
         let spare = Shared::new(&mut out.spare_capacity_mut()[..n]);
         split(n, work, |r| {
@@ -375,9 +373,7 @@ impl<T: Send + Sync> Placed<T> {
         on_teams(|t| {
             // SAFETY: each team takes its own part.
             let part = unsafe { parts.get(t) };
-            part.clear();
-            if part.capacity() < lens[t] {
-                part.reserve(lens[t]);
+            if empty_with_room(part, lens[t]) {
                 place(part, t);
             }
             fill_into(part, lens[t], work, |j| f(t, j));
@@ -394,9 +390,7 @@ impl<T: Send + Sync> Placed<T> {
         assert_eq!(lens.len(), teams().len(), "one length per team");
         self.parts.resize_with(lens.len(), Vec::new);
         for (t, part) in self.parts.iter_mut().enumerate() {
-            part.clear();
-            if part.capacity() < lens[t] {
-                part.reserve(lens[t]);
+            if empty_with_room(part, lens[t]) {
                 place(part, t);
             }
         }
@@ -434,16 +428,33 @@ impl<T: Send + Sync> Placed<T> {
     }
 }
 
-/// Binds the whole allocation of team `t`'s part to the team's node, moving any page already elsewhere.
+/// Empties `v` with room for `n`, and says whether that took a new allocation.
+/// Note: growing in place would copy the whole old allocation on one thread, and fault the new one in there too.
+fn empty_with_room<T>(v: &mut Vec<T>, n: usize) -> bool {
+    v.clear();
+    if v.capacity() >= n {
+        return false;
+    }
+    *v = Vec::with_capacity(n.max(2 * v.capacity()));
+    let bytes = v.capacity() * size_of::<T>();
+    // Note: the allocator maps a buffer this big on its own, so the advice touches nothing else.
+    if bytes >= 32 << 20 {
+        // Note: a kernel without huge pages runs on small ones, which only fault in slower.
+        let _ = numa_mem::advise_huge_pages(v.as_mut_ptr().cast(), bytes);
+    }
+    true
+}
+
+/// Binds the whole allocation of team `t`'s part to the team's node, before anything touches it.
 fn place<T>(part: &mut Vec<T>, t: usize) {
     let Some(node) = teams()[t].node else {
         return;
     };
+    let bytes = part.capacity() * size_of::<T>();
     // Note: only Linux can move pages. Elsewhere a part's pages land where its team first writes them, on its node.
     if !cfg!(target_os = "linux") {
         return;
     }
-    let bytes = part.capacity() * size_of::<T>();
     numa_mem::mbind_to_node(part.as_mut_ptr().cast(), bytes, node).unwrap_or_else(|e| {
         panic!(
             "binding a physics buffer to node {node} failed: {e}. ENGINE_NO_PIN=1 turns teams off"

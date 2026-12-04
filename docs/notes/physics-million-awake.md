@@ -188,11 +188,13 @@ At 1M boxes over the first 100 steps, nearly all awake, in ms per step:
 
 | | `avbd` | `islands` | `islands-async` |
 |---|---|---|---|
-| 1,024 piles, mean step | 148 | 119 | 120 |
-| 1,024 piles, last quarter | 230 | 166 | 170 |
+| 1,024 piles, mean step | 154 | 106 | 109 |
+| 1,024 piles, last quarter | 249 | 162 | 169 |
+| 1,024 piles, p95 / max | 254 / 264 | 164 / 170 | 174 / 179 |
 | 1,024 piles, solve | 70 | 26 | 26 |
-| one pile, mean step | 209 | 149 | 136 |
-| one pile, last quarter | 470 | 291 | 255 |
+| one pile, mean step | 193 | 126 | 112 |
+| one pile, last quarter | 441 | 256 | 223 |
+| one pile, p95 / max | 477 / 574 | 283 / 323 | 248 / 287 |
 | one pile, solve | 103 | 44 | 27 |
 
 `avbd`'s solve here is its coloring, body pass, team edge and dual update.
@@ -263,6 +265,26 @@ on the 1,024 piles and 57 ms on one pile, and now takes 31 and 43.
   its time is the first touch of each one. The rest is about a dozen passes
   of 1 to 3 ms each. Making the narrowphase write constraints itself, per
   island, would remove the contact read and most of those passes.
+
+### Stutters
+
+The slowest step used to be about twice p95: 570–620 ms against 313–333 on
+the one pile. A per-step trace of the phases found two causes.
+
+- **Growing a buffer.** `Vec::reserve` copied the whole old part on one
+  thread, then the new pages faulted in one 4 kB page at a time. A 273 to 546
+  MB points part took 130 ms to reserve, and the steps that grew took up to
+  340 ms to build. A part now takes a new empty allocation when it grows,
+  since its old items are thrown away anyway, with huge pages asked for. Its
+  team writes it in parallel. The step that grows now costs about 25 ms
+  more, not 300.
+- **NUMA balancing.** About once a run, the scatter pass of the island sort
+  took 80–95 ms instead of 1. The kernel's balancer had unmapped the sort's
+  buffer to sample who reads it, so every page faulted. `numactl
+  --localalloc` made it go away, and so does the pinned pool now, see
+  [thread-pool](thread-pool.md#pinning).
+
+The means dropped too, so part of the old mean was these stalls.
 
 ## Experiments before building
 

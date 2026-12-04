@@ -1,6 +1,6 @@
 # engine-core::util
 
-`engine-core::util` is ~2811 tokens of signatures — too many to load whole.
+`engine-core::util` is ~2859 tokens of signatures — too many to load whole.
 Each file below is one part of it; open only the ones you need.
 
 | Module | Digest | ~tok | Public symbols |
@@ -10,7 +10,7 @@ Each file below is one part of it; open only the ones you need.
 | `engine-core::util::mod` | [mod.md](mod.md) | 83 | `get_chunk_size()` |
 | `engine-core::util::my_thread_pool` | [my_thread_pool.md](my_thread_pool.md) | 465 | `BitmapTaskLayout`, `Split`, `ThreadPool`, `background_cap()`, `bitmap_task_layout()`, `idle_workers()`, `init()`, `init_with_options()`, `is_initialized()`, `num_threads()`, `parallel_for()`, `parallel_for_split()`, `pinned()`, `pool()`, `reserve_from()`, `slot()`, `spawn_background()`, `with_options()`, `work_stealing()` |
 | `engine-core::util::numa` | [numa.md](numa.md) | 334 | `Cpu`, `NumaNode`, `NumaTopology`, `cores()`, `cores_first()`, `cpus()`, `cpus_of_node()`, `current_affinity()`, `detect()`, `gpu_numa_node()`, `node_of_cpu()`, `nodes()`, `num_nodes()`, `restrict_affinity_to()`, `single_node()` |
-| `engine-core::util::numa_mem` | [numa_mem.md](numa_mem.md) | 266 | `MempolicyGuard`, `bind_to_node()`, `mbind_policy_to_node()`, `mbind_to_node()`, `page_residency()`, `page_size()`, `verify_residency_single_node()` |
+| `engine-core::util::numa_mem` | [numa_mem.md](numa_mem.md) | 314 | `MempolicyGuard`, `advise_huge_pages()`, `bind_to_node()`, `mbind_policy_to_node()`, `mbind_to_node()`, `opt_out_of_balancing()`, `page_residency()`, `page_size()`, `verify_residency_single_node()` |
 | `engine-core::util::numa_pool` | [numa_pool.md](numa_pool.md) | 568 | `Config`, `Scope`, `ThreadPool`, `init()`, `init_threads()`, `is_initialized()`, `join()`, `num_threads()`, `parallel_for()`, `parallel_for_grain()`, `parallel_for_static()`, `pool()`, `run()`, `scope()`, `spawn()`, `spawn_background()`, `with_config()`, `with_threads()` |
 | `engine-core::util::parallel` | [parallel.md](parallel.md) | 532 | `BackendKind`, `Pool`, `Team`, `backend()`, `bitmap_task_layout()`, `from_env()`, `init()`, `init_pinned()`, `init_with_options()`, `is_initialized()`, `node_teams()`, `num_threads()`, `parallel_for()`, `parallel_for_split()`, `pinned()`, `pool()`, `reserve_from()`, `slot()`, `spawn_background()`, `with_options()` |
 | `engine-core::util::seg_storage` | [seg_storage.md](seg_storage.md) | 218 | `SegStorage`, `drop()`, `get_from_slice()`, `get_from_slice_unchecked()`, `get_segment_chunk()`, `get_segment_chunk_unchecked()`, `get_unchecked()`, `get_unchecked_mut()`, `len()`, `set()` |

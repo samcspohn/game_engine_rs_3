@@ -336,7 +336,10 @@ pub mod global {
     }
 
     /// `init`, with each worker pinned to one of `cpus` (see [`Pool::pinned`]).
+    /// The calling thread and the pool leave NUMA balancing, because pinned threads place their own memory.
     pub fn init_pinned(kind: BackendKind, num_threads: usize, cpus: &[usize]) -> bool {
+        #[cfg(target_os = "linux")]
+        crate::util::numa_mem::opt_out_of_balancing().expect("set the memory policy to local");
         let ok = POOL.set(Pool::pinned(kind, num_threads, cpus)).is_ok();
         if ok {
             PINNED
