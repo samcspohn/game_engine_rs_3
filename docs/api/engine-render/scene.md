@@ -12,6 +12,7 @@ pub struct CameraComponent
 impl CameraComponent
   pub fn new() -> Self
   pub fn camera(&self) -> Option<&CameraHandle>
+  pub fn ray(&self, cursor: glam::Vec2) -> Option<(Vec3, Vec3)>
 impl Default for CameraComponent
 impl Component for CameraComponent
 pub struct OrbitController

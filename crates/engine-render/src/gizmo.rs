@@ -263,7 +263,11 @@ fn parent_basis(h: &TransformHierarchy, t: &engine_core::transform::TransformGua
 
 /// A world-space ray through the cursor, or `None` when the cursor is not
 /// over a camera whose matrix can be inverted yet.
-fn ray_through(view_proj: glam::Mat4, rect: [f32; 4], cursor: Vec2) -> Option<(Vec3, Vec3)> {
+pub(crate) fn ray_through(
+    view_proj: glam::Mat4,
+    rect: [f32; 4],
+    cursor: Vec2,
+) -> Option<(Vec3, Vec3)> {
     let inv = view_proj.inverse();
     if !inv.is_finite() {
         return None;

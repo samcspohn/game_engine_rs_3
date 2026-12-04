@@ -15,6 +15,15 @@ impl Export for DockDemo {}
 impl Component for DockDemo
 ```
 
+### crates/test-game/src/grab.rs
+
+```rust
+pub struct Grabber
+impl Export for Grabber {}
+impl Grabber
+impl Component for Grabber
+```
+
 ### crates/test-game/src/ui_demo.rs
 
 ```rust

@@ -64,6 +64,11 @@ impl CameraComponent {
     pub fn camera(&self) -> Option<&CameraHandle> {
         self.camera.as_ref()
     }
+
+    /// A world ray through window point `cursor`, such as `input::cursor_position()`.
+    pub fn ray(&self, cursor: glam::Vec2) -> Option<(Vec3, Vec3)> {
+        self.camera.as_ref()?.ray(cursor)
+    }
 }
 
 impl Default for CameraComponent {

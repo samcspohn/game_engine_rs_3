@@ -193,7 +193,8 @@ it race the frame's spawns, removals and `update`s for the same components.
 - **They act in the next step.** Unlike body changes, which lag a step, the
   job applies pushes before it steps. A push that wakes a body, or speeds
   one up by more than gravity does in a step, outgrows the trees prepared
-  for that step, so `native` prepares the step again. A smaller one is
+  for that step, so `native` prepares the step again from the same awake
+  bodies and kinematic targets the dropped one held. A smaller one is
   inside the slack gravity already needs. A body the job inserts gets its
   pushes after its insert, so a body spawned and pushed in one frame keeps
   its push, and a body it replaces gets none.
@@ -201,10 +202,15 @@ it race the frame's spawns, removals and `update`s for the same components.
   like `World::destroy`, and the step drops it once the slot holds someone
   else. A push for a dead slot is dropped when it's made, and one for a
   body removed in an earlier step is ignored by the backend.
-- **Reading.** `physics::velocity(world, entity)` returns the velocity and
-  spin in the last snapshot, with the same rules as `raycast`. Snapshot
-  entries hold them beside the pose, which cost nothing measurable at 1M
-  bodies.
+- **Reading.** `physics::body(world, entity)` returns the pose, velocity,
+  spin and mass in the last snapshot, with the same rules as `raycast`.
+  Snapshot entries hold velocity and spin beside the pose, which cost
+  nothing measurable at 1M bodies. Mass comes from the shapes queries
+  already keep.
+- **Example.** test-game's physics scene drags a body with the left button
+  (`crates/test-game/src/grab.rs`). A critically damped spring, scaled by
+  mass and carrying the body's weight, pulls the grabbed point to the
+  cursor's ray with a force and a torque.
 
 ## Rolling resistance
 
@@ -296,6 +302,7 @@ id to both components.
   trace every 2 s. `native` and `avbd` time their phases, and rapier reports
   none.
 - `cargo run -r -p test-game -- --physics 1000` is the same scene on screen.
+  Left-drag a body to pull it around, and left-drag elsewhere to orbit.
 - `--piles N` on either splits the boxes into N separate piles on a square
   grid, two pile widths apart so they land as separate islands.
   `--bodies 1000000 --piles 1024` is the million-body bench.

@@ -719,7 +719,7 @@ mod tests {
             if self.calls == self.at {
                 push::set_velocity(world, e, Vec3::Y * 5.0, Vec3::ZERO);
             } else if self.calls == self.at + 1 {
-                self.seen = query::velocity(world, e);
+                self.seen = query::body(world, e).map(|b| (b.velocity, b.spin));
             }
         }
     }

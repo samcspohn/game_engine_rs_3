@@ -599,6 +599,17 @@ impl Native {
         }
     }
 
+    /// Drops the prepared step, and puts back the awake list and kinematic targets it took.
+    /// Note: call it before bodies move in the list, because the awake list holds body indices.
+    fn unprepare(&mut self) {
+        if let Some((awake, targets, _)) = self.prepared.take() {
+            self.order = awake;
+            for (i, p, q) in targets {
+                self.bodies[i].target.get_or_insert((p, q));
+            }
+        }
+    }
+
     fn new_island(&mut self) -> u32 {
         let island = Island {
             keys: Vec::new(),
@@ -1023,6 +1034,7 @@ impl Native {
 
 impl PhysicsBackend for Native {
     fn insert(&mut self, key: u32, desc: &BodyDesc) {
+        self.unprepare();
         self.remove(key);
         assert!(desc.shapes.len() <= 4, "a body has at most 4 shapes");
         let mesh = desc
@@ -1073,7 +1085,7 @@ impl PhysicsBackend for Native {
                 ..State::default()
             },
         );
-        (self.prepared, self.keys) = (None, Arc::default());
+        self.keys = Arc::default();
         let i = self.bodies.len();
         self.bodies.push(body);
         if key as usize >= self.index.len() {
@@ -1093,6 +1105,7 @@ impl PhysicsBackend for Native {
 
     fn remove(&mut self, key: u32) {
         let Some(i) = self.index_of(key) else { return };
+        self.unprepare();
         self.wake(i);
         self.mark(i);
         self.bodies.swap_remove(i);
@@ -1102,15 +1115,15 @@ impl PhysicsBackend for Native {
         self.index[key as usize] = NONE;
         self.rest.full = true;
         self.order_dirty = true;
-        (self.prepared, self.keys) = (None, Arc::default());
+        self.keys = Arc::default();
     }
 
     fn set_kinematic_pose(&mut self, key: u32, position: Vec3, rotation: Quat) {
         let Some(i) = self.index_of(key) else { return };
         let b = &mut self.bodies[i];
         if b.kind == BodyKind::Kinematic {
-            b.target = Some((position, rotation));
-            self.prepared = None;
+            self.unprepare();
+            self.bodies[i].target = Some((position, rotation));
         }
     }
 
@@ -1121,8 +1134,8 @@ impl PhysicsBackend for Native {
             return;
         }
         if self.bodies[i].asleep() {
+            self.unprepare();
             self.wake(i);
-            self.prepared = None;
         }
         let b = &mut self.bodies[i];
         let before = b.reach(1.0);
@@ -1133,12 +1146,9 @@ impl PhysicsBackend for Native {
         let local = b.rotation.inverse() * pushed.impulse.1;
         b.spin += b.rotation * (b.inv_inertia * local);
         let slack = |dt: f32| crate::GRAVITY.length() * dt;
-        if self
-            .prepared
-            .as_ref()
-            .is_some_and(|p| b.reach(1.0) - before > slack(p.2))
-        {
-            self.prepared = None;
+        let grew = b.reach(1.0) - before;
+        if self.prepared.as_ref().is_some_and(|p| grew > slack(p.2)) {
+            self.unprepare();
         }
     }
 
@@ -1306,10 +1316,14 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_push_past_gravity_s_slack_drops_the_prepared_step_and_a_smaller_one_keeps_it() {
+    fn a_push_past_gravity_s_slack_prepares_the_step_again_and_a_smaller_one_keeps_it() {
         let _l = lock();
         for (name, mut w) in solvers() {
             w.insert(1, &desc(BodyKind::Dynamic, Vec3::Y * 50.0, cube(0.5)));
+            w.insert(
+                2,
+                &desc(BodyKind::Dynamic, Vec3::new(10.0, 50.0, 0.0), cube(0.5)),
+            );
             let slack = crate::GRAVITY.length() * crate::STEP;
             let by = |v: f32| Pushed {
                 impulse: (Vec3::X * v, Vec3::ZERO),
@@ -1325,6 +1339,16 @@ pub(crate) mod tests {
             assert!(w.prepared.is_none(), "{name}: a big push kept the step");
             let v = w.bodies[w.index_of(1).unwrap()].velocity.x;
             assert!((v - 2.4 * slack).abs() < 1e-5, "{name}: velocity {v}");
+            let (before, other) = (pose(&w, 1).0, pose(&w, 2).0);
+            w.step(crate::STEP);
+            assert!(
+                pose(&w, 1).0.x > before.x,
+                "{name}: the pushed body didn't move"
+            );
+            assert!(
+                pose(&w, 2).0.y < other.y,
+                "{name}: the other body stopped falling"
+            );
         }
     }
 

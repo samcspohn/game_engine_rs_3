@@ -100,7 +100,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 
 use engine_core::{Entity, WorldId};
-use glam::{Mat4, Quat, Vec3};
+use glam::{Mat4, Quat, Vec2, Vec3};
 use parking_lot::Mutex;
 
 use vulkano::{
@@ -397,6 +397,15 @@ impl CameraHandle {
 
     pub fn rect(&self) -> Option<[f32; 4]> {
         *self.0.rect.lock()
+    }
+
+    /// A world ray through window point `cursor`, as an origin and a unit direction.
+    /// Note: none before the camera has a view, or while its panel has no size.
+    pub fn ray(&self, cursor: Vec2) -> Option<(Vec3, Vec3)> {
+        let [w, h] = crate::stats::screen();
+        let rect = self.rect().unwrap_or([0.0, 0.0, w, h]);
+        let sized = rect[2] > 0.0 && rect[3] > 0.0;
+        sized.then(|| crate::gizmo::ray_through(self.view_proj().0, rect, cursor))?
     }
 
     /// Is `p` over this camera's panel? What keeps a drag in one document

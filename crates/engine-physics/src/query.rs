@@ -61,15 +61,32 @@ pub fn raycast(world: &World, origin: Vec3, direction: Vec3, max: f32) -> Option
     (d != Vec3::ZERO).then(|| p.raycast(origin, d, max))?
 }
 
-/// `entity`'s velocity and spin in `world`'s last finished step.
+/// A body as its world's last finished step left it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BodyState {
+    pub position: Vec3,
+    pub rotation: Quat,
+    pub velocity: Vec3,
+    pub spin: Vec3,
+    /// Note: what the body would weigh if it were dynamic.
+    pub mass: f32,
+}
+
+/// `entity`'s body in `world`'s last finished step.
 /// Note: none for a body changed since that step, or on a backend without queries.
-pub fn velocity(world: &World, entity: Entity) -> Option<(Vec3, Vec3)> {
+pub fn body(world: &World, entity: Entity) -> Option<BodyState> {
     let worlds = WORLDS.read();
     let p = worlds.get(world.id() as usize)?;
     let k = entity.id as usize;
-    p.shapes.get(k)?.as_ref()?;
+    let shapes = p.shapes.get(k)?.as_ref()?;
     let s = p.snapshot.as_ref()?.poses.get(k)?;
-    Some((s.velocity, s.spin))
+    Some(BodyState {
+        position: s.position,
+        rotation: s.rotation,
+        velocity: s.velocity,
+        spin: s.spin,
+        mass: shapes.iter().map(|c| c.mass().0).sum(),
+    })
 }
 
 /// Leaves a changed or removed body out of queries until a snapshot made after the change.

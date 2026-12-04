@@ -151,6 +151,7 @@ tools/poke type hull; tools/poke key Enter
 tools/poke focus                 # what holds the keyboard, and its text
 tools/poke shot                  # PNG of the frame -> target/shots/, path printed
 tools/poke rec 26 drag a --to b  # film a gesture, one PNG per frame
+tools/poke press a; tools/poke move b; tools/poke release b  # hold across real time
 tools/poke quit
 ```
 

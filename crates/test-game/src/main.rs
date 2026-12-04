@@ -29,6 +29,7 @@
 //! `engine-editor-api` is unreachable by design.
 
 mod dock_demo;
+mod grab;
 mod ui_demo;
 
 use clap::{Parser, ValueEnum};
@@ -41,6 +42,7 @@ use engine::{
 use test_game_scripts::Rotator;
 
 use dock_demo::DockDemo;
+use grab::Grabber;
 use ui_demo::UiDemo;
 
 // ─── CLI ────────────────────────────────────────────────────────────────────
@@ -240,7 +242,9 @@ fn build_physics_scene(n: u32, piles: u32, shape: PhysicsShape, hills: bool, roo
     root.spawn(_Transform::default(), move |mut e| {
         let mut orbit = OrbitController::new();
         (orbit.target, orbit.distance) = (Vec3::new(0.0, side as f32, 0.0), distance);
-        e.add_component(orbit).add_component(CameraComponent::new());
+        e.add_component(Grabber::default())
+            .add_component(orbit)
+            .add_component(CameraComponent::new());
     });
     for i in 0..n {
         let (pile, j) = (i / per, i % per);

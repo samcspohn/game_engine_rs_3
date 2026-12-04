@@ -36,6 +36,7 @@ Without the variable the socket is never opened and the app is unchanged.
 | `tools/poke dblclick <target>` | double click |
 | `tools/poke rclick <target>` | secondary button — what opens a context menu |
 | `tools/poke drag <target> --to <target>` | press, move, release |
+| `tools/poke press <target>` / `release <target>` | hold the left button down across real time, such as a physics drag |
 | `tools/poke move <x>,<y>` / `wheel <lines>` | hover / scroll |
 | `tools/poke type <text>` | insert text |
 | `tools/poke key <spec>` | `Enter` `Tab` `Escape` `Backspace` `Left` `ctrl+a` `shift+End` |

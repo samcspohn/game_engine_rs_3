@@ -290,6 +290,16 @@ fn dispatch(line: &str) -> String {
             }
             Err(e) => e,
         },
+        // Note: a drag runs in a few frames, so these hold the button across real time instead.
+        "press" | "release" => match target(arg) {
+            Ok(p) => {
+                let mut steps = sweep(p);
+                steps.push(Step::Button(p, cmd == "press"));
+                push(steps);
+                format!("ok {} {}", p[0], p[1])
+            }
+            Err(e) => e,
+        },
         "drag" => {
             // `--to` and not `->`: the shell eats the latter as a redirect.
             let Some((a, b)) = arg.split_once("--to") else {

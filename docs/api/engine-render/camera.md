@@ -37,6 +37,7 @@ impl CameraHandle
   pub fn set_projection(&self, fov_y_radians: f32, z_near: f32, z_far: f32)
   pub fn set_rect(&self, rect: Option<[f32; 4]>)
   pub fn rect(&self) -> Option<[f32; 4]>
+  pub fn ray(&self, cursor: Vec2) -> Option<(Vec3, Vec3)>
   pub fn contains(&self, p: [f32; 2]) -> bool
   pub fn camera_count() -> usize
   pub fn of_world(world: WorldId) -> Option<CameraHandle>

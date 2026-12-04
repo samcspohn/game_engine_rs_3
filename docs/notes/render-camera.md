@@ -47,6 +47,8 @@ mints a camera on the world the entity was spawned in and a post-frame pass
 feeds it that entity's pose; `OrbitController::for_camera` skips the component
 and drives a camera the app owns. `camera.draw_world(id)` adds a world to what
 that camera composites — gizmos over a document, sharing one depth buffer.
+`CameraComponent::ray(cursor)` is the world ray through a window point, over
+the camera's panel or the whole window when it has none.
 
 Naming a world is also what makes it *drawn*: a world minted after `run` —
 the editor's new-scene document, a game's overlay — gets its SoT and its

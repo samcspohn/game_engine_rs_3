@@ -44,15 +44,15 @@ inside it.
 | `engine-physics::native` | [engine-physics/native.md](engine-physics/native.md) | 704 | — |
 | `engine-physics::backend` | [engine-physics/backend.md](engine-physics/backend.md) | 290 | `Backend`, `BodyDesc`, `BodyKind`, `PhysicsBackend`, `Pushed`, `Shape`, `ShapeDesc`, `TriMesh` |
 | `engine-physics::components` | [engine-physics/components.md](engine-physics/components.md) | 276 | `BoxCollider`, `CapsuleCollider`, `MeshCollider`, `RigidBody`, `SphereCollider`, `Surface` |
-| `engine-physics::lib` | [engine-physics/lib.md](engine-physics/lib.md) | 122 | — |
+| `engine-physics::lib` | [engine-physics/lib.md](engine-physics/lib.md) | 124 | — |
 | `engine-physics::par` | [engine-physics/par.md](engine-physics/par.md) | 183 | — |
 | `engine-physics::push` | [engine-physics/push.md](engine-physics/push.md) | 124 | — |
-| `engine-physics::query` | [engine-physics/query.md](engine-physics/query.md) | 245 | `Hit`, `Snapshot` |
+| `engine-physics::query` | [engine-physics/query.md](engine-physics/query.md) | 271 | `BodyState`, `Hit`, `Snapshot` |
 | `engine-physics::rapier` | [engine-physics/rapier.md](engine-physics/rapier.md) | 66 | — |
 | `engine-physics::system` | [engine-physics/system.md](engine-physics/system.md) | 151 | `Physics` |
 | `engine-render::assets` | [engine-render/assets.md](engine-render/assets.md) | 574 | `GpuMaterial`, `GpuMaterialStore`, `GpuMeshStore`, `GpuTextureStore`, `MeshTableEntry` |
 | `engine-render::ui` | [engine-render/ui/index.md](engine-render/ui/index.md) | 1089 | `BarMenu`, `Button`, `ButtonStyle`, `Checkbox`, `CheckboxStyle`, `DockSpace`, `DockStyle`, `Drag`, `DragNode`, `DragPanel`, `DropMark`, `Dropped`, `Event`, `Events`, +48 more |
-| `engine-render::camera` | [engine-render/camera.md](engine-render/camera.md) | 1260 | `CameraHandle`, `CameraResolution`, `CameraSceneResources`, `CameraState`, `DrawPlan`, `RenderCamera`, `WorldSource` |
+| `engine-render::camera` | [engine-render/camera.md](engine-render/camera.md) | 1274 | `CameraHandle`, `CameraResolution`, `CameraSceneResources`, `CameraState`, `DrawPlan`, `RenderCamera`, `WorldSource` |
 | `engine-render::capture` | [engine-render/capture.md](engine-render/capture.md) | 115 | — |
 | `engine-render::components` | [engine-render/components.md](engine-render/components.md) | 194 | `MeshRenderer` |
 | `engine-render::frame` | [engine-render/frame.md](engine-render/frame.md) | 348 | — |
@@ -65,8 +65,8 @@ inside it.
 | `engine-render::input` | [engine-render/input.md](engine-render/input.md) | 428 | `Input`, `Key`, `Keystroke`, `Mods` |
 | `engine-render::lib` | [engine-render/lib.md](engine-render/lib.md) | 195 | `Window` |
 | `engine-render::overlay` | [engine-render/overlay.md](engine-render/overlay.md) | 100 | `OverlayVertex` |
-| `engine-render::scene` | [engine-render/scene.md](engine-render/scene.md) | 248 | `CameraComponent`, `OrbitController` |
+| `engine-render::scene` | [engine-render/scene.md](engine-render/scene.md) | 264 | `CameraComponent`, `OrbitController` |
 | `engine-render::stats` | [engine-render/stats.md](engine-render/stats.md) | 74 | — |
 | `engine-render::swapchain` | [engine-render/swapchain.md](engine-render/swapchain.md) | 308 | — |
 | `engine-render::transform_gpu` | [engine-render/transform_gpu.md](engine-render/transform_gpu.md) | 738 | `ComponentSlot`, `StageTimes`, `StagingMemory`, `TransformGpuShared`, `WorldTransformGpu` |
-| `test-game` | [test-game.md](test-game.md) | 137 | `DockDemo`, `UiDemo` |
+| `test-game` | [test-game.md](test-game.md) | 170 | `DockDemo`, `Grabber`, `UiDemo` |

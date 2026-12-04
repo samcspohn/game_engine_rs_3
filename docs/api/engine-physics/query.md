@@ -11,7 +11,9 @@ pub struct Hit
   pub entity: Entity, pub point: Vec3, pub normal: Vec3, pub distance: f32
 pub struct Snapshot
 pub fn raycast(world: &World, origin: Vec3, direction: Vec3, max: f32) -> Option<Hit>
-pub fn velocity(world: &World, entity: Entity) -> Option<(Vec3, Vec3)>
+pub struct BodyState
+  pub position: Vec3, pub rotation: Quat, pub velocity: Vec3, pub spin: Vec3, pub mass: f32
+pub fn body(world: &World, entity: Entity) -> Option<BodyState>
 impl Published
 impl Bodies
   pub fn insert(&mut self, key: u32, d: &BodyDesc)
