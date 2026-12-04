@@ -191,13 +191,14 @@ it race the frame's spawns, removals and `update`s for the same components.
   Multiply by the frame's `dt` and use `add_impulse` for a push spread over
   frames.
 - **They act in the next step.** Unlike body changes, which lag a step, the
-  job applies pushes before it steps. A push that wakes a body, or speeds
-  one up by more than gravity does in a step, outgrows the trees prepared
-  for that step, so `native` prepares the step again from the same awake
-  bodies and kinematic targets the dropped one held. A smaller one is
+  job applies pushes before it steps. A push that wakes a body, or speeds one
+  up by more than gravity does in a step, outgrows the trees prepared for that
+  step, so `native` prepares the step again. `prepare` only reads the last
+  step's awake list, the bodies woken since and the kinematic targets, and the
+  step uses them up, so a dropped prepare loses nothing. A smaller one is
   inside the slack gravity already needs. A body the job inserts gets its
-  pushes after its insert, so a body spawned and pushed in one frame keeps
-  its push, and a body it replaces gets none.
+  pushes after its insert, so a body spawned and pushed in one frame keeps its
+  push, and a body it replaces gets none.
 - **Stale entities.** A push keeps the slot generation it was made with,
   like `World::destroy`, and the step drops it once the slot holds someone
   else. A push for a dead slot is dropped when it's made, and one for a

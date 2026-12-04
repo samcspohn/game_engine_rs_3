@@ -599,17 +599,6 @@ impl Native {
         }
     }
 
-    /// Drops the prepared step, and puts back the awake list and kinematic targets it took.
-    /// Note: call it before bodies move in the list, because the awake list holds body indices.
-    fn unprepare(&mut self) {
-        if let Some((awake, targets, _)) = self.prepared.take() {
-            self.order = awake;
-            for (i, p, q) in targets {
-                self.bodies[i].target.get_or_insert((p, q));
-            }
-        }
-    }
-
     fn new_island(&mut self) -> u32 {
         let island = Island {
             keys: Vec::new(),
@@ -879,23 +868,25 @@ impl Native {
 
     /// The awake and kinematic bodies, in last step's tree order so each thread meets the bodies it last wrote.
     /// Also turns each kinematic target into the velocity that reaches it, and returns the targets.
+    /// Note: reads the last step's list and the bodies woken since without using them up, so it can run again.
     fn awake_list(&mut self, dt: f32) -> (Vec<u32>, Vec<(usize, Vec3, Quat)>) {
-        let joined = std::mem::take(&mut self.joined);
-        let mut from = std::mem::take(&mut self.order);
-        if std::mem::take(&mut self.order_dirty) {
-            from = (0..self.bodies.len() as u32).collect();
-        } else if !joined.is_empty() {
+        let merged: Vec<u32>;
+        let from: &[u32] = if self.order_dirty {
+            merged = (0..self.bodies.len() as u32).collect();
+            &merged
+        } else if !self.joined.is_empty() {
             // Note: a body that slept and woke within one step is in both lists.
             let mut listed = vec![false; self.bodies.len()];
-            for &i in &from {
+            for &i in &self.order {
                 listed[i as usize] = true;
             }
-            from.extend(
-                joined
-                    .into_iter()
-                    .filter(|&i| !std::mem::replace(&mut listed[i as usize], true)),
-            );
-        }
+            let joined = self.joined.iter().copied();
+            let joined = joined.filter(|&i| !std::mem::replace(&mut listed[i as usize], true));
+            merged = self.order.iter().copied().chain(joined).collect();
+            &merged
+        } else {
+            &self.order
+        };
         let bs = par::Shared::new(&mut self.bodies);
         let mut awake = par::collect(from.len(), par::BODIES, |r| {
             let pick = |&i: &u32| {
@@ -926,7 +917,7 @@ impl Native {
         let targets = aimed.into_iter().map(|k| {
             awake[k] &= !AIMED;
             let i = awake[k] as usize;
-            let (p, q) = self.bodies[i].target.take().unwrap();
+            let (p, q) = self.bodies[i].target.unwrap();
             (i, p, q)
         });
         let targets = targets.collect();
@@ -1034,7 +1025,6 @@ impl Native {
 
 impl PhysicsBackend for Native {
     fn insert(&mut self, key: u32, desc: &BodyDesc) {
-        self.unprepare();
         self.remove(key);
         assert!(desc.shapes.len() <= 4, "a body has at most 4 shapes");
         let mesh = desc
@@ -1085,7 +1075,7 @@ impl PhysicsBackend for Native {
                 ..State::default()
             },
         );
-        self.keys = Arc::default();
+        (self.prepared, self.keys) = (None, Arc::default());
         let i = self.bodies.len();
         self.bodies.push(body);
         if key as usize >= self.index.len() {
@@ -1105,7 +1095,6 @@ impl PhysicsBackend for Native {
 
     fn remove(&mut self, key: u32) {
         let Some(i) = self.index_of(key) else { return };
-        self.unprepare();
         self.wake(i);
         self.mark(i);
         self.bodies.swap_remove(i);
@@ -1115,15 +1104,15 @@ impl PhysicsBackend for Native {
         self.index[key as usize] = NONE;
         self.rest.full = true;
         self.order_dirty = true;
-        self.keys = Arc::default();
+        (self.prepared, self.keys) = (None, Arc::default());
     }
 
     fn set_kinematic_pose(&mut self, key: u32, position: Vec3, rotation: Quat) {
         let Some(i) = self.index_of(key) else { return };
         let b = &mut self.bodies[i];
         if b.kind == BodyKind::Kinematic {
-            self.unprepare();
-            self.bodies[i].target = Some((position, rotation));
+            b.target = Some((position, rotation));
+            self.prepared = None;
         }
     }
 
@@ -1134,8 +1123,8 @@ impl PhysicsBackend for Native {
             return;
         }
         if self.bodies[i].asleep() {
-            self.unprepare();
             self.wake(i);
+            self.prepared = None;
         }
         let b = &mut self.bodies[i];
         let before = b.reach(1.0);
@@ -1148,7 +1137,7 @@ impl PhysicsBackend for Native {
         let slack = |dt: f32| crate::GRAVITY.length() * dt;
         let grew = b.reach(1.0) - before;
         if self.prepared.as_ref().is_some_and(|p| grew > slack(p.2)) {
-            self.unprepare();
+            self.prepared = None;
         }
     }
 
@@ -1163,6 +1152,9 @@ impl PhysicsBackend for Native {
                 self.prepared.take().unwrap()
             }
         };
+        // Note: the step uses up what `prepare` only read, so a dropped prepare loses nothing.
+        self.joined.clear();
+        self.order_dirty = false;
         let (mut contacts, wake) = self.find_contacts(dt);
         self.laps.lap("sleepers hit");
         let (bodies, g) = (&mut self.bodies, crate::GRAVITY);
@@ -1175,7 +1167,8 @@ impl PhysicsBackend for Native {
         }
 
         for (i, p, q) in targets {
-            (self.bodies[i].position, self.bodies[i].rotation) = (p, q);
+            let b = &mut self.bodies[i];
+            (b.position, b.rotation, b.target) = (p, q, None);
         }
         let bodies = &self.bodies;
         let poses = self.poses.writer();
@@ -1324,11 +1317,14 @@ pub(crate) mod tests {
                 2,
                 &desc(BodyKind::Dynamic, Vec3::new(10.0, 50.0, 0.0), cube(0.5)),
             );
+            // Note: one step first, so the next prepare starts from that step's awake list.
+            run(&mut w, 1);
             let slack = crate::GRAVITY.length() * crate::STEP;
             let by = |v: f32| Pushed {
-                impulse: (Vec3::X * v, Vec3::ZERO),
+                impulse: (Vec3::NEG_Y * v, Vec3::ZERO),
                 ..Pushed::default()
             };
+            let falling = w.bodies[w.index_of(1).unwrap()].velocity.y;
             w.prepare(crate::STEP);
             w.push(1, by(0.9 * slack));
             assert!(
@@ -1337,12 +1333,12 @@ pub(crate) mod tests {
             );
             w.push(1, by(1.5 * slack));
             assert!(w.prepared.is_none(), "{name}: a big push kept the step");
-            let v = w.bodies[w.index_of(1).unwrap()].velocity.x;
-            assert!((v - 2.4 * slack).abs() < 1e-5, "{name}: velocity {v}");
+            let v = w.bodies[w.index_of(1).unwrap()].velocity.y - falling;
+            assert!((v + 2.4 * slack).abs() < 1e-5, "{name}: velocity {v}");
             let (before, other) = (pose(&w, 1).0, pose(&w, 2).0);
             w.step(crate::STEP);
             assert!(
-                pose(&w, 1).0.x > before.x,
+                pose(&w, 1).0.y < before.y,
                 "{name}: the pushed body didn't move"
             );
             assert!(
