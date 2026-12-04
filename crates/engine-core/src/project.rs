@@ -38,7 +38,7 @@ pub struct Settings {
     /// like every other stored path.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub startup_scene: Option<PathBuf>,
-    /// Seconds of game time each physics step covers. 1/24 when absent.
+    /// Seconds of game time each physics step covers. 1/30 when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub physics_step: Option<f32>,
     /// Keys the engine doesn't know, reported when the file is read.

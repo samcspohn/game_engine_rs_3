@@ -26,15 +26,15 @@
   bodies
 - physics: per-object sleep, so a jostle wakes only the sleepers the motion
   reaches, see the physics note
-- physics: `native` creeps on a still base, so an 8-box stack on a sleeping
-  bottom leans 3.2 cm, failing its 3 cm test
-- physics: `avbd`'s 8-box stack sinks its bottom box 1.05 cm, failing its 1 cm
-  test
+- physics: at a 1/30 step `avbd` slides a box 6.9 m where friction stops it at
+  5.9 m, and hops 2.5 cm on a mesh seam. Both pass at 1/24, see the physics note
 - physics: one box in 1M fell through the floor in `avbd`, at step 480 of a
   1,024-pile drop
 - physics: pair search takes 12 ms more on the 1M bench's `--terrain`, from
   walking the mesh's triangle tree once per body
 - physics: `avbd` ignores restitution, so nothing bounces
+- physics: run the experiments in the physics-million-awake proposal before
+  building it
 - physics: `avbd` doesn't pin sticking contact points, the paper's static
   friction aid
 - physics: the resting trees rebuild whole on most new sleepers while the big

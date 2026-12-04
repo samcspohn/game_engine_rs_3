@@ -21,7 +21,7 @@ use crate::push;
 use crate::query::{self, Bodies, Snapshot};
 
 /// The step when neither the project's `physics_step` nor [`set_step_size`] sets one.
-pub const STEP: f32 = 1.0 / 24.0;
+pub const STEP: f32 = 1.0 / 30.0;
 /// The bits of the step every world takes, 0 until it is first read or set.
 static STEP_SIZE: AtomicU32 = AtomicU32::new(0);
 
@@ -785,7 +785,7 @@ mod tests {
                 at: 1,
                 ..Kick::default()
             },
-            6,
+            8,
         );
         assert!(top > 10.5, "the box only reached {top}");
     }

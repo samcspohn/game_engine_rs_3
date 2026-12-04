@@ -1400,13 +1400,11 @@ pub(crate) mod tests {
                 w.insert(k, &desc(BodyKind::Dynamic, at, cube(0.5)));
             }
             run(&mut w, 600);
-            // Note: native creeps on a base that slept early, see docs/todo.md.
-            let lean = if name == "native" { 0.03 } else { 0.02 };
             for k in 0..8 {
                 let (p, _) = pose(&w, k);
                 let want = 0.5 + k as f32;
                 assert!(
-                    Vec3::new(p.x, 0.0, p.z).length() < lean,
+                    Vec3::new(p.x, 0.0, p.z).length() < 0.02,
                     "{name}: box {k} drifted to {p}"
                 );
                 // Note: each contact sinks by about SLOP, more under more weight.

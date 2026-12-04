@@ -211,7 +211,7 @@ components, stepped by a per-world `Physics` system through a batch-shaped
 `PhysicsBackend` trait. `ENGINE_PHYSICS` picks `avbd` (the default), the
 engine's own backend with an augmented vertex block descent solver,
 `native`, the same backend with a Box2D-style solver, or rapier. The step is
-1/24 s unless `project.json`'s `physics_step` or `set_step_size` sets it.
+1/30 s unless `project.json`'s `physics_step` or `set_step_size` sets it.
 `physics::raycast` finds the nearest body a ray hits in the last finished
 step, walking `native`'s own broadphase trees. Rapier has no queries.
 `Component::physics_update` runs once before each step, and `add_force`,
@@ -402,7 +402,7 @@ Notes, by area:
 | Editor | [editor](docs/notes/editor.md), [editor-document-split](docs/notes/editor-document-split.md), [play-mode](docs/notes/play-mode.md), [undo](docs/notes/undo.md) |
 | Rendering | [gpu-driven-rendering](docs/notes/gpu-driven-rendering.md), [shaders](docs/notes/shaders.md), [render-camera](docs/notes/render-camera.md), [gizmo](docs/notes/gizmo.md) |
 | GPU data path | [transform-gpu](docs/notes/transform-gpu.md), [frame-loop](docs/notes/frame-loop.md), [staging-balancer](docs/notes/staging-balancer.md), [texture-update](docs/notes/texture-update.md) |
-| Physics | [physics](docs/notes/physics.md) |
+| Physics | [physics](docs/notes/physics.md), [physics-million-awake](docs/notes/physics-million-awake.md) (proposal) |
 | Core | [reflection](docs/notes/reflection.md), [scene-file](docs/notes/scene-file.md), [inherited-scenes](docs/notes/inherited-scenes.md), [resources](docs/notes/resources.md), [packaging](docs/notes/packaging.md), [thread-pool](docs/notes/thread-pool.md) |
 | Performance | [benchmarks](docs/notes/benchmarks.md), [scatter-overlap-bench](docs/notes/scatter-overlap-bench.md) |
 

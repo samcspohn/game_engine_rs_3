@@ -7,7 +7,7 @@ one item you are changing, not the module to find out what exists.
 ### crates/engine-physics/src/system.rs
 
 ```rust
-pub const STEP: f32 = 1.0 / 24.0;
+pub const STEP: f32 = 1.0 / 30.0;
 pub fn step_size() -> f32
 pub fn set_step_size(seconds: f32)
 pub fn steps_per_second() -> f32

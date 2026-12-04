@@ -62,10 +62,10 @@ step. Once the last job is done and a step is owed, the frame starts a job
 that makes the body changes queued since and takes one step. While a job
 runs, frames go on.
 
-The step is 1/24 s. A project sets its own with `physics_step` (in seconds)
+The step is 1/30 s. A project sets its own with `physics_step` (in seconds)
 in `project.json`, and code with `physics::set_step_size`, which wins over
 the project and applies from the next job. A `physics_step` that isn't a
-positive number is reported, and the step stays 1/24 s. One step covers
+positive number is reported, and the step stays 1/30 s. One step covers
 every world.
 
 A job never takes more than one step, and time owed past one step is
@@ -416,9 +416,10 @@ moved to 3D.
   tunnelling into it.
 - **Rolling resistance.** See [Rolling resistance](#rolling-resistance).
 - **Solver.** Soft contacts over 4 substeps, each a solve with push-out and a
-  relax without it, then one restitution pass. Overlap of up to `SLOP`
-  (5 mm) is allowed at rest, which stops resting contacts flickering. Each
-  contact sinks by about that much, more under more weight.
+  relax without it, then one restitution pass. Overlap of up to `SLOP` (5 mm)
+  is allowed at rest, which stops resting contacts flickering. Each contact
+  sinks by about that much, more under more weight. Friction is solved before
+  the normal rows, see [Sleeping part of a pile](#sleeping-part-of-a-pile).
 - **Warm starting.** Each step starts from last step's impulses. Points are
   matched by their anchor in the first body's frame, within a tenth of the
   smaller body's size. The larger body's size let every point of a box on a
@@ -846,13 +847,20 @@ step went from 49 to 31 ms. Pairs come out of the two trees in a different
 order, so the runs play out differently, and part of that is fewer boxes
 awake.
 
-`native` creeps on a base that went to sleep early. The bottom of an
-8-box stack sleeps while the top is still settling under the sleep speed,
-and the top then leans 2.1 cm instead of 0.9 cm. `avbd`'s stack stays
-straight. Giving a contact with a sleeper the softness of one with an awake
-body didn't change it. The slide is worth finding, because it is likely
-what kept `native`'s piles from ever resting. Their edge boxes kept sliding
-on the still ground the same way.
+`native` used to creep on a still base. Sleep only made it show, because
+a stack of 3 or more boxes on a fixed box crept with sleep off too, 14 cm
+in 20 s, while 1 or 2 boxes stood still. The four corners of a contact are
+solved one after another, so the first ones take more of the load and the
+box turns slightly. Friction was solved after them and turned that turn
+into a slide. Solving friction first, as Box2D v2 does, fixed it:
+
+| | 8-box stack lean | awake at step 500, 16 piles of 1,024 | awake at step 500, one pile of 4,096 |
+|---|---|---|---|
+| friction last | 6.7 cm | 78 | 1,497 |
+| friction first | 1.4 cm | 3 | 1,141 |
+
+Reversing the corners' order on the relax pass cut the creep as much, but
+leaned the stack 2.3 cm and left more of the piles awake.
 
 Per-object sleep is the step after this. Each body would sleep on its own,
 and a moving body would wake only the sleepers it touches. A woken body
@@ -976,6 +984,24 @@ ms. A 5 mm cap let 1 through and cost more. Other fixes failed:
 - Raising k to hold the force within the gap broke the single-precision Newton
   step.
 - Carrying no force stopped the piles settling.
+
+The cap also makes a stack sink. A new contact's k is about the box's mass
+over the step squared, so at 1/24 the cap held about 10 N. The bottom
+contact of an 8-box stack needs about 38 N per corner while it lands, so it
+sank to 13 mm. α eases that out over about a second, and the stack fell
+asleep first at 10.5 mm. With sleep off it settles at 6 mm. At 1/30 it
+sleeps at 8.8 mm. Other fixes cost elsewhere:
+- A 4× cap sank it only 7.5 mm, but let 8 of 1M boxes through the floor. A
+  2× cap left 516 of them awake at the end against 267.
+- Capping at the force the contact held the step before, when that is
+  larger, sank it 8.3 mm. But 1 of 1M boxes went through, and 445 stayed
+  awake.
+- α of 0.9 hopped a box sliding over mesh seams 19 cm. Using it only between
+  bodies under 0.05 m/s left 71 of 100,000 boxes awake at 75 s against 6.
+
+At 1/30 a sliding box is braked at only 82% of μg, though its contact holds
+the full normal force and friction. It is 77% at 1/60 and 94% at 1/24, so
+the slide fix above holds only at 1/24.
 
 On that stack `native` topples, and its top box lands 14.5 m away. `avbd`
 stands, sinking about 7 mm per contact. Settled pile times in the bench, on

@@ -449,6 +449,12 @@ fn solve_contact(
     let (ma, mb) = (&motion[c.a], &motion[c.b]);
     let (mut a, mut b) = c.load(vel);
     let n = c.normal;
+    // Note: friction solved after the normal rows turned their uneven corner
+    // impulses into a sideways creep.
+    for p in &mut c.points[..c.count] {
+        let max = c.friction * p.normal.impulse;
+        clamped(&mut p.tangent, c.tangents, max, &ends, &mut a, &mut b);
+    }
     for p in &mut c.points[..c.count] {
         let d = (mb.dp - ma.dp) + (mb.dq * p.rb - ma.dq * p.ra);
         let s = d.dot(n) + p.adjusted;
@@ -469,10 +475,6 @@ fn solve_contact(
         row.impulse = total;
         p.max_normal_impulse = p.max_normal_impulse.max(impulse);
         row.apply(n, impulse, &ends, &mut a, &mut b);
-    }
-    for p in &mut c.points[..c.count] {
-        let max = c.friction * p.normal.impulse;
-        clamped(&mut p.tangent, c.tangents, max, &ends, &mut a, &mut b);
     }
     if c.rolling > 0.0 {
         let normal: f32 = c.points[..c.count].iter().map(|p| p.normal.impulse).sum();
