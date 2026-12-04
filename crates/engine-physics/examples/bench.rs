@@ -197,6 +197,7 @@ fn main() {
         let mut steps = Vec::with_capacity(args.steps as usize);
         let mut moved = Duration::ZERO;
         let (mut sink, mut poses) = (0.0, Vec::new());
+        let mut heights: Vec<f32> = Vec::new();
         let dt: f32 = std::env::var("DT").map_or(STEP, |v| 1.0 / v.parse::<f32>().unwrap());
         let mut window = Duration::ZERO;
         for k in 0..args.steps {
@@ -218,6 +219,12 @@ fn main() {
             b.moved(&mut poses);
             sink += poses.iter().map(|p| p.1.y).sum::<f32>();
             moved += t.elapsed();
+            for &(key, at, _) in &poses {
+                if heights.len() <= key as usize {
+                    heights.resize(key as usize + 1, f32::NAN);
+                }
+                heights[key as usize] = at.y;
+            }
         }
         std::hint::black_box(sink);
         print_phases(
@@ -240,6 +247,14 @@ fn main() {
             at(0.95),
             at(1.0),
             ms(moved / args.steps)
+        );
+        let seen = heights.iter().filter(|y| !y.is_nan());
+        let highest = seen.clone().fold(f32::MIN, |a, &y| a.max(y));
+        println!(
+            "{:<12} above 1.2 m {}, highest {highest:.1} m, below the floor {}",
+            "",
+            seen.clone().filter(|&&y| y > 1.2).count(),
+            seen.filter(|&&y| y < 0.0).count(),
         );
     }
 }

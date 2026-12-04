@@ -10,6 +10,8 @@ one item you are changing, not the module to find out what exists.
 impl Constraint
 impl Scratch
 impl Cut
+  pub fn at(&self, i: usize) -> (usize, usize)
+  pub fn lens(&self) -> Vec<usize>
 ```
 
 ### crates/engine-physics/src/native/bvh.rs
@@ -61,6 +63,13 @@ impl Contacts
   pub fn shared(&mut self) -> Writer<'_>
 impl Writer<'_>
   pub unsafe fn get(&self, i: usize) -> &mut Contact
+```
+
+### crates/engine-physics/src/native/islands.rs
+
+```rust
+impl Pose
+impl Scratch
 ```
 
 ### crates/engine-physics/src/native/mesh.rs

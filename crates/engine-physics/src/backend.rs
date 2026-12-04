@@ -117,6 +117,14 @@ const BUILTIN: &[Backend] = &[
         name: "native",
         make: crate::native::make,
     },
+    Backend {
+        name: "islands",
+        make: crate::native::make_islands,
+    },
+    Backend {
+        name: "islands-async",
+        make: crate::native::make_islands_async,
+    },
     #[cfg(feature = "rapier")]
     Backend {
         name: "rapier",

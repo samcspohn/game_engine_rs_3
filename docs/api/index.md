@@ -41,7 +41,7 @@ inside it.
 | `engine-core::worlds` | [engine-core/worlds.md](engine-core/worlds.md) | 167 | `WorldHandle` |
 | `engine-derive` | [engine-derive.md](engine-derive.md) | 154 | — |
 | `engine-editor-api` | [engine-editor-api.md](engine-editor-api.md) | 127 | — |
-| `engine-physics::native` | [engine-physics/native.md](engine-physics/native.md) | 704 | — |
+| `engine-physics::native` | [engine-physics/native.md](engine-physics/native.md) | 746 | — |
 | `engine-physics::backend` | [engine-physics/backend.md](engine-physics/backend.md) | 290 | `Backend`, `BodyDesc`, `BodyKind`, `PhysicsBackend`, `Pushed`, `Shape`, `ShapeDesc`, `TriMesh` |
 | `engine-physics::components` | [engine-physics/components.md](engine-physics/components.md) | 276 | `BoxCollider`, `CapsuleCollider`, `MeshCollider`, `RigidBody`, `SphereCollider`, `Surface` |
 | `engine-physics::lib` | [engine-physics/lib.md](engine-physics/lib.md) | 124 | — |

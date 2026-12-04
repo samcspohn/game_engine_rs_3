@@ -36,21 +36,21 @@ const AHEAD: usize = 2;
 
 /// Motion since the step began, with the turn as a rotation vector.
 #[derive(Clone, Copy, Default)]
-struct Delta {
-    p: Vec3,
-    r: Vec3,
+pub(super) struct Delta {
+    pub p: Vec3,
+    pub r: Vec3,
 }
 
 /// Note: a body with no mass isn't solved, and keeps the motion it started with.
 #[derive(Clone, Copy)]
-struct Mover {
+pub(super) struct Mover {
     /// Where the body coasts to with no contacts.
     target: Delta,
-    mass: f32,
+    pub mass: f32,
     inertia: Mat3,
 }
 
-const STILL: Mover = Mover {
+pub(super) const STILL: Mover = Mover {
     target: Delta {
         p: Vec3::ZERO,
         r: Vec3::ZERO,
@@ -82,11 +82,11 @@ struct Roll {
 
 /// Note: the points come last, so a contact with few of them spans fewer cache lines.
 #[repr(C)]
-struct Constraint {
-    a: u32,
-    b: u32,
+pub(super) struct Constraint {
+    pub a: u32,
+    pub b: u32,
     /// The contact it was made from, which gets its forces back at the end.
-    contact: u32,
+    pub contact: u32,
     friction: f32,
     count: usize,
     rolling: f32,
@@ -174,7 +174,7 @@ impl Scratch {
 }
 
 /// Where each team's part of a whole array starts, and the whole length at the end.
-struct Cut(Vec<usize>);
+pub(super) struct Cut(pub Vec<usize>);
 
 impl Cut {
     fn team(&self, i: usize) -> usize {
@@ -182,7 +182,7 @@ impl Cut {
     }
 
     /// The team holding item `i`, and where it sits in that team's part.
-    fn at(&self, i: usize) -> (usize, usize) {
+    pub fn at(&self, i: usize) -> (usize, usize) {
         let t = self.team(i);
         (t, i - self.0[t])
     }
@@ -191,13 +191,13 @@ impl Cut {
         self.0[t]..self.0[t + 1]
     }
 
-    fn lens(&self) -> Vec<usize> {
+    pub fn lens(&self) -> Vec<usize> {
         self.0.windows(2).map(|w| w[1] - w[0]).collect()
     }
 }
 
 /// Teams are packed into an edge's constraint reference, so there can be at most this many.
-const TEAM_BITS: u32 = 3;
+pub(super) const TEAM_BITS: u32 = 3;
 
 /// Moves every body in `awake` through one step of `dt`, and stores each contact's forces for the next.
 /// Note: the forces are kept in the contact's impulse fields.
@@ -214,26 +214,6 @@ pub(super) fn solve(
     let slot = par::invert(bodies.len(), 0, awake, |k| k as u32 + 1);
     let n = awake.len() + 1;
     let body = |k: usize| (k > 0).then(|| &bodies[awake[k - 1] as usize]);
-    let solved = |b: &Body| b.kind == BodyKind::Dynamic && b.inv_mass > 0.0;
-    let coast = |b: &Body| {
-        if !solved(b) {
-            return Delta {
-                p: b.velocity * dt,
-                r: b.spin * dt,
-            };
-        }
-        let w = b.spin / (1.0 + dt * b.angular_damping);
-        let turn = w.length() * dt;
-        Delta {
-            p: b.velocity * dt / (1.0 + dt * b.linear_damping),
-            r: w * dt
-                * if turn > MAX_ROTATION {
-                    MAX_ROTATION / turn
-                } else {
-                    1.0
-                },
-        }
-    };
     // Note: body 0 stands in for the unsolved, and team 0 holds it.
     let teams = par::teams().len();
     assert!(
@@ -253,25 +233,7 @@ pub(super) fn solve(
         offsets,
     } = scratch;
     movers.fill(&lens, par::BODIES, |t, j| {
-        body(cut.0[t] + j).map_or(STILL, |b| {
-            if !solved(b) {
-                return Mover {
-                    target: coast(b),
-                    ..STILL
-                };
-            }
-            let c = coast(b);
-            let rot = Mat3::from_quat(b.rotation);
-            let inertia = b.inv_inertia.map(|i| if i > 0.0 { 1.0 / i } else { 0.0 });
-            Mover {
-                target: Delta {
-                    p: c.p + gravity * (dt * dt),
-                    r: c.r,
-                },
-                mass: 1.0 / b.inv_mass,
-                inertia: rot * Mat3::from_diagonal(inertia) * rot.transpose(),
-            }
-        })
+        body(cut.0[t] + j).map_or(STILL, |b| mover_for(b, gravity, dt))
     });
     let movers = &*movers;
     let mover = |k: usize| {
@@ -280,7 +242,7 @@ pub(super) fn solve(
     };
     let solved = |k: u32| mover(k as usize).mass > 0.0;
     x.fill(&lens, par::BODIES, |t, j| {
-        body(cut.0[t] + j).map_or(Delta::default(), coast)
+        body(cut.0[t] + j).map_or(Delta::default(), |b| coast(b, dt))
     });
 
     // Note: a contact goes to the team of its first solved body, so most of a team's contacts stay home.
@@ -318,21 +280,11 @@ pub(super) fn solve(
         let (i, c) = picks[t][j];
         let (a, b) = (slot[c.a as usize], slot[c.b as usize]);
         let at = (bodies[c.a as usize].position, bodies[c.b as usize].position);
-        let (ma, mb) = (mover(a as usize).mass, mover(b as usize).mass);
-        let light = if mb > 0.0 && (ma == 0.0 || mb < ma) {
-            b
-        } else {
-            a
+        let end = |k: u32| {
+            let points = points_on[k as usize].load(Ordering::Relaxed);
+            (mover(k as usize).mass, points)
         };
-        let lighter = mover(light as usize).mass;
-        let share = 1.0 / points_on[light as usize].load(Ordering::Relaxed).max(1) as f32;
-        let least = (lighter / (dt * dt)).max(K_MIN);
-        let floors = Floors {
-            normal: least,
-            tangent: (least * share).max(K_MIN),
-            grip: lighter * gravity.length() * share,
-        };
-        prepare(c, i, a, b, at, &floors)
+        prepare(c, i, a, b, at, &floors(end(a), end(b), gravity, dt))
     });
     adjacency(edge_parts, offsets, constraints, &cut, &solved);
     laps.lap("avbd prepare");
@@ -376,8 +328,7 @@ pub(super) fn solve(
     };
     laps.lap("avbd color");
     let inv_h2 = 1.0 / (dt * dt);
-    let iterations: u32 = std::env::var("ITERS").map_or(ITERATIONS, |v| v.parse().unwrap());
-    for _ in 0..iterations {
+    for _ in 0..iterations() {
         {
             let xs = x.shared();
             // SAFETY: a neighbour never has this body's color, so no one writes these now.
@@ -458,15 +409,7 @@ pub(super) fn solve(
         par::split(cs.len(), par::CONSTRAINTS, |r| {
             for c in &cs[r] {
                 // SAFETY: each contact made one constraint.
-                let contact = unsafe { out.get(c.contact as usize) };
-                for (p, q) in contact.points[..c.count].iter_mut().zip(&c.points) {
-                    p.normal_impulse = q.lambda.x;
-                    p.tangent_impulse = c.basis[1] * q.lambda.y + c.basis[2] * q.lambda.z;
-                    p.penalty = [q.k.x, q.k.y.max(q.k.z)];
-                }
-                contact.rolling_impulse =
-                    c.basis[1] * c.roll.lambda.x + c.basis[2] * c.roll.lambda.y;
-                contact.rolling_penalty = c.roll.k;
+                give_back(c, unsafe { out.get(c.contact as usize) });
             }
         });
     });
@@ -485,8 +428,81 @@ pub(super) fn solve(
     laps.lap("avbd finish");
 }
 
+pub(super) fn iterations() -> u32 {
+    std::env::var("ITERS").map_or(ITERATIONS, |v| v.parse().unwrap())
+}
+
+pub(super) fn solved(b: &Body) -> bool {
+    b.kind == BodyKind::Dynamic && b.inv_mass > 0.0
+}
+
+/// Where `b` moves this step with no contacts.
+pub(super) fn coast(b: &Body, dt: f32) -> Delta {
+    if !solved(b) {
+        return Delta {
+            p: b.velocity * dt,
+            r: b.spin * dt,
+        };
+    }
+    let w = b.spin / (1.0 + dt * b.angular_damping);
+    let turn = w.length() * dt;
+    let limit = if turn > MAX_ROTATION {
+        MAX_ROTATION / turn
+    } else {
+        1.0
+    };
+    Delta {
+        p: b.velocity * dt / (1.0 + dt * b.linear_damping),
+        r: w * dt * limit,
+    }
+}
+
+pub(super) fn mover_for(b: &Body, gravity: Vec3, dt: f32) -> Mover {
+    let c = coast(b, dt);
+    if !solved(b) {
+        return Mover { target: c, ..STILL };
+    }
+    let rot = Mat3::from_quat(b.rotation);
+    let inertia = b.inv_inertia.map(|i| if i > 0.0 { 1.0 / i } else { 0.0 });
+    Mover {
+        target: Delta {
+            p: c.p + gravity * (dt * dt),
+            r: c.r,
+        },
+        mass: 1.0 / b.inv_mass,
+        inertia: rot * Mat3::from_diagonal(inertia) * rot.transpose(),
+    }
+}
+
+/// What a contact starts from, given each end's mass and its count of contact points.
+pub(super) fn floors((ma, pa): (f32, u32), (mb, pb): (f32, u32), gravity: Vec3, dt: f32) -> Floors {
+    let (lighter, points) = if mb > 0.0 && (ma == 0.0 || mb < ma) {
+        (mb, pb)
+    } else {
+        (ma, pa)
+    };
+    let share = 1.0 / points.max(1) as f32;
+    let least = (lighter / (dt * dt)).max(K_MIN);
+    Floors {
+        normal: least,
+        tangent: (least * share).max(K_MIN),
+        grip: lighter * gravity.length() * share,
+    }
+}
+
+/// Stores `c`'s forces and stiffness in `contact`, for the next step's warm start.
+pub(super) fn give_back(c: &Constraint, contact: &mut Contact) {
+    for (p, q) in contact.points[..c.count].iter_mut().zip(&c.points) {
+        p.normal_impulse = q.lambda.x;
+        p.tangent_impulse = c.basis[1] * q.lambda.y + c.basis[2] * q.lambda.z;
+        p.penalty = [q.k.x, q.k.y.max(q.k.z)];
+    }
+    contact.rolling_impulse = c.basis[1] * c.roll.lambda.x + c.basis[2] * c.roll.lambda.y;
+    contact.rolling_penalty = c.roll.k;
+}
+
 /// What a contact starts from, set by the lighter body and shared over its contact points.
-struct Floors {
+pub(super) struct Floors {
     /// The lighter body's mass over the step squared.
     /// Note: from `K_MIN` a new contact took most of the iterations to stiffen, so a box landing on a column skidded off.
     normal: f32,
@@ -496,7 +512,7 @@ struct Floors {
     grip: f32,
 }
 
-fn prepare(
+pub(super) fn prepare(
     c: &Contact,
     contact: u32,
     a: u32,
@@ -551,10 +567,10 @@ fn prepare(
 
 /// One of a body's constraints, and the body at its other end.
 #[derive(Clone, Copy, Default)]
-struct Edge {
+pub(super) struct Edge {
     /// The constraint's place in its team's part, then its team, then 1 for the `b` end.
-    end: u32,
-    other: u32,
+    pub end: u32,
+    pub other: u32,
 }
 
 /// The constraint at an edge's end.
@@ -759,7 +775,7 @@ fn color<'a>(
 }
 
 /// The part of `0..n` team `t` takes, sized to its share of the threads.
-fn team_part(n: usize, t: usize) -> Range<usize> {
+pub(super) fn team_part(n: usize, t: usize) -> Range<usize> {
     let teams = par::teams();
     let size = |t: &par::Team| t.threads.len();
     let total: usize = teams.iter().map(size).sum();
@@ -772,7 +788,7 @@ fn outer(a: Vec3A, b: Vec3A) -> Mat3A {
 }
 
 /// One Newton step on body `k`'s pose, with every other body held where it is.
-fn step_body<'a>(
+pub(super) fn step_body<'a>(
     m: &Mover,
     k: u32,
     read: &impl Fn(u32) -> Delta,
@@ -839,7 +855,7 @@ fn step_body<'a>(
     }
 }
 
-fn update_dual(c: &mut Constraint, read: &impl Fn(u32) -> Delta) {
+pub(super) fn update_dual(c: &mut Constraint, read: &impl Fn(u32) -> Delta) {
     let (xa, xb) = (read(c.a), read(c.b));
     let mut normal = 0.0;
     for i in 0..c.count {

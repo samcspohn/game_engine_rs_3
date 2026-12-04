@@ -104,8 +104,8 @@ pub(crate) struct Bvh {
 
 /// The radix sort's buffers.
 #[derive(Default)]
-struct Sort {
-    keys: Vec<(u32, u32)>,
+pub(super) struct Sort {
+    pub keys: Vec<(u32, u32)>,
     spare: Vec<(u32, u32)>,
     /// Where each chunk's run of each digit starts, before the digits below it are added.
     column: Vec<u32>,
@@ -326,7 +326,7 @@ fn spread(x: u32) -> u32 {
 const DIGIT: u32 = 10;
 
 /// Sorts by the first field and keeps equal keys in order, so the result doesn't depend on the thread count.
-fn radix_sort(sort: &mut Sort) {
+pub(super) fn radix_sort(sort: &mut Sort) {
     let Sort {
         keys,
         spare: out,

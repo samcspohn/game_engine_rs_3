@@ -1,8 +1,9 @@
-# Physics: a million awake bodies at 30 fps (proposal)
+# Physics: a million awake bodies at 30 fps
 
-Nothing here is built yet. This is a plan for making a step of 1M awake
-rigid bodies fit in 33 ms on this machine, and the reasons behind it. The
-current engines are in [physics](physics.md).
+A plan for making a step of 1M awake rigid bodies fit in 33 ms on this
+machine, and the reasons behind it. Its solver is built as the `islands` and
+`islands-async` backends, see [What is built](#what-is-built). The rest of the
+plan is not built yet. The other engines are in [physics](physics.md).
 
 ## Where the step goes now
 
@@ -90,21 +91,22 @@ than on the global coloring a GPU needs.
 
 ### Islands too big for one core
 
-A heap of 100k connected boxes is one island, so it is cut into blocks by its
-curve order.
+A heap of 100k connected boxes is one island, so it is cut into blocks of a
+few hundred bodies along its curve order. Two blocks that share a contact
+meet at a seam. There are two ways to handle a seam, and both are built.
 
-- **Blocks.** A block holds about 15k bodies so that it fits in one CCX's
-  L3. The CCX's 8 cores solve it, coloring inside the block only. Their
-  barriers share an L3 line and take well under a microsecond.
-- **Seams by mass splitting** (Tonge, Benevolenski and Voroshilov 2012). A
-  body on a seam gets one copy in each block that touches it, each with its
-  share of the mass. Blocks solve their copies on their own. After each
-  iteration the copies are averaged. A block waits only for the blocks
-  beside it, by a flag each one sets, so no barrier ever spans the machine.
-- **Determinism.** Blocks are cut by space and body count, not by thread
-  count, so two runs on any number of threads still match.
-- Mass splitting was built for impulse solvers. Averaging the copies' AVBD
-  positions is the same idea, but it is untested.
+- **Block colors (`islands`).** Blocks that touch get different colors, and a
+  color's blocks run while the others wait. Each block still solves its own
+  bodies in order, so this is exactly a Gauss-Seidel solve, and the result is
+  the same on any thread count.
+- **No waiting (`islands-async`).** Every block runs all its iterations at
+  once, and reads the bodies across its seams as they are at that moment.
+  It never waits, but the result depends on timing.
+- **Mass splitting was dropped.** It gives a seam body a copy per block and
+  averages them, which an impulse solver needs (Tonge, Benevolenski and
+  Voroshilov 2012). AVBD already moves one body at a time with its
+  neighbours held still, so coloring the blocks gives an exact solve with no
+  copies to average.
 
 ### Smaller data
 
@@ -158,6 +160,67 @@ take 15–25 ms.
 | Krylov or direct solves | poor | Global sums are global barriers |
 | Half-rate stepping of far islands | a game-level option | Islands don't touch, so it is exact between them |
 
+## What is built
+
+`islands` and `islands-async` are `avbd`'s solve run block by block, in
+`native/islands.rs`. The trees, contacts, warm start and sleep are `avbd`'s.
+
+- **Islands** come from this step's contacts, with the union-find sleep
+  uses, not from the broadphase yet. A stable radix sort on (island, tree
+  index) lists each island's bodies in tree order, the same on any thread
+  count.
+- **Blocks.** An island of up to 4 pieces stays whole, in a block with the
+  islands after it in tree order. A bigger island is cut every
+  `ENGINE_ISLAND_BLOCK` bodies, 512 by default. Teams take whole blocks, so a
+  block's bodies and constraints sit on one node.
+- **A contact on a seam has a copy in both blocks.** Each block reads and
+  updates only its own copies, so blocks never write each other's
+  constraints. The copy in the first solved body's block gives the forces
+  back to the contact. A body's position is the only thing read across a
+  seam, and it is stored as atomics so a read never tears.
+- **A block that touches no other** runs all its iterations at once in both
+  modes, while its data is in cache. Only blocks with seams take turns by
+  color in `islands`.
+- **A block's dual update** runs right after its own body sweep, not after
+  every block's. So a later block in the same iteration sees the new forces.
+
+At 1M boxes over the first 100 steps, nearly all awake, in ms per step:
+
+| | `avbd` | `islands` | `islands-async` |
+|---|---|---|---|
+| 1,024 piles, mean step | 154 | 116 | 119 |
+| 1,024 piles, last quarter | 240 | 168 | 170 |
+| 1,024 piles, solve | 76 | 26 | 25 |
+| one pile, mean step | 205 | 169 | 135 |
+| one pile, last quarter | 450 | 364 | 267 |
+| one pile, solve | 99 | 61 | 27 |
+
+`avbd`'s solve here is its coloring, body pass, team edge and dual update.
+`islands`' solve is its body sweeps and dual updates, and it needs no coloring
+of bodies.
+
+- **Separate piles cost nothing to keep exact.** No pile is cut, so no block
+  has a seam, and the two modes give the same result to the bit.
+- **One huge pile costs 2.2× in the solve to keep exact**, 34 ms a step, or a
+  quarter of the step. Each iteration runs one phase per block color, and a
+  phase lasts as long as its slowest block. Async has no phases.
+- **Async drives boxes through the floor when seams are dense.** With blocks
+  of 128 bodies, 1,836 of the one pile's boxes fell through by step 100.
+  Exact mode lost none at any size.
+
+| One pile, block size | `islands` solve | `islands-async` solve | async below
+the floor | |---|---|---|---| | 2048 | 161 ms | 31 ms | 0 | | 512 | 61 ms | 28
+ms | 1 | | 128 | 51 ms | 32 ms | 1,836 |
+
+- **Piles fall asleep sooner.** At step 200 of the 1,024-pile bench, 250k
+  boxes were awake against 687k in `avbd`. So the settled quarter of a
+  300-step run took 41 ms against `avbd`'s 93. A block's bodies are solved
+  in order, so each sweep reaches further than one color's pass. The piles
+  stand about 2% lower, with 509k boxes above 1.2 m against 520k.
+- **What is left.** Prepare is now the largest solve phase, at 30 ms on the
+  piles and 48 ms on one pile. It is still `avbd`'s contact copy and warm
+  start, and it is the next target, with the narrowphase moved per island.
+
 ## Experiments before building
 
 1. Count L3, local DRAM and remote DRAM fills in the body pass with Zen 3's
@@ -175,7 +238,6 @@ take 15–25 ms.
 
 - Should awake bodies be counted all at once, or as an active share of 1M with
   the rest asleep?
-- Must results match on every thread count? If not, seams could read stale
-  copies and skip even the neighbour flags.
-- Should this be a new backend beside `avbd`, so the bench can time them side
-  by side, as `avbd` was built beside `native`?
+- Exact mode on one huge pile waits once per block color per iteration.
+  Fewer colors, or blocks shaped so each color has more of them, would cut
+  that wait.

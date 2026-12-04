@@ -2,8 +2,9 @@
 
 `engine-physics` puts rigid bodies behind a `PhysicsBackend` trait so rapier,
 an engine of our own and PhysX can run the same scene and be timed against
-each other. Rapier, `native` (the engine's own) and `avbd` (`native` with
-another solver) are built today.
+each other. Rapier, `native` (the engine's own), `avbd` (`native` with another
+solver), and `islands` and `islands-async` (`avbd`'s solve run block by block,
+see [physics-million-awake](physics-million-awake.md)) are built today.
 
 ## The pieces
 
@@ -20,9 +21,10 @@ another solver) are built today.
   every component's `physics_update` ([pushes](#pushes-and-physics_update)).
 - **The backend list** in `backend.rs`. Built-in engines come first, then any
   a crate adds with `physics::register(name, make)`. The first, `avbd`, is the
-  default, ahead of `native` and rapier. `ENGINE_PHYSICS=<name>` picks
-  another for every world made after it is read. An unknown name panics
-  with the list. It never runs some other backend in its place.
+  default, ahead of `native`, the two `islands` backends and rapier.
+  `ENGINE_PHYSICS=<name>` picks another for every world made after it is read.
+  An unknown name panics with the list. It never runs some other backend in
+  its place.
 
 ## Why the trait is batch-shaped
 
@@ -311,6 +313,8 @@ id to both components.
   test-game, swaps the boxes, and mixed takes the three in turn. The ground
   is walled in so balls can't roll off it. test-game's capsules use
   `assets/capsule/capsule.obj`, which fits `CapsuleCollider`'s default.
+- The bench prints how many bodies end above 1.2 m, the highest, and how many
+  fell below the floor, so a faster backend can't hide a worse pile.
 - `--terrain` on either drops the bodies on generated hills, a triangle mesh
   of 820k triangles at 1M bodies, instead of the flat ground.
 

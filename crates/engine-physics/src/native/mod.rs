@@ -7,6 +7,7 @@ mod avbd;
 mod bvh;
 mod collide;
 mod contacts;
+mod islands;
 mod mesh;
 mod separate;
 use crate::par;
@@ -53,6 +54,14 @@ pub(crate) fn make() -> Box<dyn PhysicsBackend> {
 
 pub(crate) fn make_avbd() -> Box<dyn PhysicsBackend> {
     Box::new(Native::avbd())
+}
+
+pub(crate) fn make_islands() -> Box<dyn PhysicsBackend> {
+    Box::new(Native::islands(true, islands::block_size()))
+}
+
+pub(crate) fn make_islands_async() -> Box<dyn PhysicsBackend> {
+    Box::new(Native::islands(false, islands::block_size()))
 }
 
 struct Body {
@@ -345,6 +354,7 @@ fn union(parent: &[AtomicU32], a: u32, b: u32) {
 enum Solver {
     Soft(solver::Scratch),
     Avbd(avbd::Scratch),
+    Islands(islands::Scratch),
 }
 
 impl Default for Solver {
@@ -492,6 +502,13 @@ impl Native {
     fn avbd() -> Self {
         Self {
             solver: Solver::Avbd(avbd::Scratch::default()),
+            ..Self::default()
+        }
+    }
+
+    fn islands(exact: bool, block: usize) -> Self {
+        Self {
+            solver: Solver::Islands(islands::Scratch::new(exact, block)),
             ..Self::default()
         }
     }
@@ -1164,6 +1181,9 @@ impl PhysicsBackend for Native {
                 self.laps.lap("solve");
             }
             Solver::Avbd(s) => avbd::solve(s, bodies, &awake, &mut contacts, g, dt, &mut self.laps),
+            Solver::Islands(s) => {
+                islands::solve(s, bodies, &awake, &mut contacts, g, dt, &mut self.laps)
+            }
         }
 
         for (i, p, q) in targets {
@@ -1285,9 +1305,29 @@ pub(crate) mod tests {
         lock
     }
 
+    const SOLVERS: [&str; 5] = [
+        "native",
+        "avbd",
+        "islands",
+        "islands-async",
+        "islands-seams",
+    ];
+
+    /// `islands-seams` cuts every pile into blocks of 4 bodies, so its seams and block colors get tested.
+    fn solver(name: &str) -> Native {
+        match name {
+            "native" => Native::default(),
+            "avbd" => Native::avbd(),
+            "islands" => Native::islands(true, 512),
+            "islands-async" => Native::islands(false, 512),
+            "islands-seams" => Native::islands(true, 4),
+            _ => unreachable!("{name} isn't a solver"),
+        }
+    }
+
     /// Every solver, each in an empty world.
-    fn solvers() -> [(&'static str, Native); 2] {
-        [("native", Native::default()), ("avbd", Native::avbd())]
+    fn solvers() -> impl Iterator<Item = (&'static str, Native)> {
+        SOLVERS.into_iter().map(|n| (n, solver(n)))
     }
 
     fn ground(w: &mut Native) {
@@ -1429,13 +1469,9 @@ pub(crate) mod tests {
     #[test]
     fn a_pile_split_across_threads_comes_out_the_same_every_run() {
         let _lock = lock();
-        for (name, _) in solvers() {
+        for name in SOLVERS.into_iter().filter(|&n| n != "islands-async") {
             let drop = || {
-                let mut w = if name == "avbd" {
-                    Native::avbd()
-                } else {
-                    Native::default()
-                };
+                let mut w = solver(name);
                 ground(&mut w);
                 for k in 0..512u32 {
                     let (x, y, z) = (k % 8, k / 64, (k / 8) % 8);
