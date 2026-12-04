@@ -8,6 +8,7 @@ one item you are changing, not the module to find out what exists.
 
 ```rust
 impl Constraint
+  pub fn points(&self) -> Range<usize>
 impl Scratch
 impl Cut
   pub fn at(&self, i: usize) -> (usize, usize)
@@ -70,6 +71,7 @@ impl Writer<'_>
 ```rust
 impl Pose
 impl Scratch
+impl Entry
 ```
 
 ### crates/engine-physics/src/native/mesh.rs

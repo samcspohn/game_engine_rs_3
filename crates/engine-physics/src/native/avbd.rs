@@ -5,6 +5,7 @@
 //! holds it. See docs/notes/physics.md.
 
 use std::f32::consts::PI;
+use std::mem::MaybeUninit;
 use std::ops::Range;
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -61,11 +62,11 @@ pub(super) const STILL: Mover = Mover {
 
 /// Rows are the normal and two tangents.
 #[derive(Clone, Copy, Default)]
-struct Point {
+pub(super) struct Point {
     ra: Vec3,
     rb: Vec3,
-    /// The error at the start of the step.
-    c0: Vec3,
+    /// The normal's error at the start of the step. The tangents' start at zero.
+    c0: f32,
     lambda: Vec3,
     k: Vec3,
     /// The normal force friction is bounded by, fixed for the step.
@@ -80,19 +81,19 @@ struct Roll {
     k: f32,
 }
 
-/// Note: the points come last, so a contact with few of them spans fewer cache lines.
-#[repr(C)]
+/// Note: its points are kept apart, so a contact with fewer than 4 takes no room for the rest.
 pub(super) struct Constraint {
     pub a: u32,
     pub b: u32,
     /// The contact it was made from, which gets its forces back at the end.
     pub contact: u32,
     friction: f32,
-    count: usize,
+    /// Where its points start in its team's part of the points.
+    first: u32,
+    count: u32,
     rolling: f32,
     roll: Roll,
     basis: [Vec3; 3],
-    points: [Point; 4],
 }
 
 impl Constraint {
@@ -101,7 +102,13 @@ impl Constraint {
         let (ra, rb) = (Vec3A::from(p.ra), Vec3A::from(p.rb));
         let at_b = Vec3A::from(b.p) + Vec3A::from(b.r).cross(rb);
         let d = at_b - (Vec3A::from(a.p) + Vec3A::from(a.r).cross(ra));
-        Vec3A::from(p.c0) + self.basis().transpose() * d
+        let mut e = self.basis().transpose() * d;
+        e.x += p.c0;
+        e
+    }
+
+    pub fn points(&self) -> Range<usize> {
+        self.first as usize..(self.first + self.count) as usize
     }
 
     fn basis(&self) -> Mat3A {
@@ -153,6 +160,8 @@ pub(super) struct Scratch {
     movers: Placed<Mover>,
     x: Placed<Delta>,
     constraints: Placed<Constraint>,
+    /// Each constraint's 4 places, filled or not.
+    points: Placed<Point>,
     edges: Placed<Edge>,
     /// Where each body's edges start in its team's part, and one more for the end.
     offsets: Placed<u32>,
@@ -166,6 +175,7 @@ impl Scratch {
             self.movers.misplaced(),
             self.x.misplaced(),
             self.constraints.misplaced(),
+            self.points.misplaced(),
             self.edges.misplaced(),
             self.offsets.misplaced(),
         ];
@@ -229,6 +239,7 @@ pub(super) fn solve(
         movers,
         x,
         constraints,
+        points,
         edges: edge_parts,
         offsets,
     } = scratch;
@@ -276,16 +287,24 @@ pub(super) fn solve(
         });
     }
     let picked: Vec<usize> = picks.iter().map(Vec::len).collect();
-    constraints.fill(&picked, par::CONSTRAINTS, |t, j| {
-        let (i, c) = picks[t][j];
-        let (a, b) = (slot[c.a as usize], slot[c.b as usize]);
-        let at = (bodies[c.a as usize].position, bodies[c.b as usize].position);
-        let end = |k: u32| {
-            let points = points_on[k as usize].load(Ordering::Relaxed);
-            (mover(k as usize).mass, points)
-        };
-        prepare(c, i, a, b, at, &floors(end(a), end(b), gravity, dt))
-    });
+    let places: Vec<usize> = picked.iter().map(|n| 4 * n).collect();
+    let fill = |ps: &[Shared<'_, MaybeUninit<Point>>]| {
+        constraints.fill(&picked, par::CONSTRAINTS, |t, j| {
+            let (i, c) = picks[t][j];
+            let (a, b) = (slot[c.a as usize], slot[c.b as usize]);
+            let at = (bodies[c.a as usize].position, bodies[c.b as usize].position);
+            let end = |k: u32| {
+                let points = points_on[k as usize].load(Ordering::Relaxed);
+                (mover(k as usize).mass, points)
+            };
+            let floors = floors(end(a), end(b), gravity, dt);
+            // SAFETY: each constraint writes its own 4 places.
+            let out = unsafe { ps[t].slice(4 * j..4 * j + 4) };
+            prepare(c, i, a, b, at, &floors, 4 * j as u32, out)
+        });
+    };
+    // SAFETY: `prepare` writes all 4 places of every constraint.
+    unsafe { points.write_all(&places, fill) };
     adjacency(edge_parts, offsets, constraints, &cut, &solved);
     laps.lap("avbd prepare");
     let (edge_parts, offsets) = (&*edge_parts, &*offsets);
@@ -336,13 +355,17 @@ pub(super) fn solve(
                 let (t, j) = cut.at(k as usize);
                 unsafe { xs[t].read(j) }
             };
-            let cs = &*constraints;
-            let constraint = |end: u32| constraint(cs, end);
+            let (cs, ps) = (&*constraints, &*points);
+            let constraint = |end: u32| constraint(cs, ps, end);
             let solve = |list: &[u32], skip_edge: bool| {
                 for (i, &k) in list.iter().enumerate() {
                     if let Some(&ahead) = list.get(i + AHEAD) {
                         for e in edges(ahead as usize) {
-                            prefetch(constraint(e.end));
+                            let (team, j) = place(e.end);
+                            prefetch(&cs.part(team)[j]);
+                            let four: &[Point; 4] =
+                                ps.part(team)[4 * j..4 * j + 4].try_into().unwrap();
+                            prefetch(four);
                         }
                     }
                     if skip_edge && on_edge[k as usize] {
@@ -390,12 +413,13 @@ pub(super) fn solve(
             x.part(t)[j]
         };
         let counts: Vec<usize> = (0..teams).map(|t| constraints.part(t).len()).collect();
-        let cs = constraints.shared();
+        let (cs, ps) = (constraints.shared(), points.shared());
         par::on_teams(|t| {
             par::split(counts[t], par::CONSTRAINTS, |r| {
                 for i in r {
                     // SAFETY: each team updates its own part, and the pool hands out each constraint once.
-                    update_dual(unsafe { cs[t].get(i) }, &read);
+                    let c = unsafe { cs[t].get(i) };
+                    update_dual(c, unsafe { ps[t].slice(c.points()) }, &read);
                 }
             });
         });
@@ -405,11 +429,11 @@ pub(super) fn solve(
     drop(picks);
     let out = contacts.shared();
     par::on_teams(|t| {
-        let cs = constraints.part(t);
+        let (cs, ps) = (constraints.part(t), points.part(t));
         par::split(cs.len(), par::CONSTRAINTS, |r| {
             for c in &cs[r] {
                 // SAFETY: each contact made one constraint.
-                give_back(c, unsafe { out.get(c.contact as usize) });
+                give_back(c, &ps[c.points()], unsafe { out.get(c.contact as usize) });
             }
         });
     });
@@ -491,8 +515,8 @@ pub(super) fn floors((ma, pa): (f32, u32), (mb, pb): (f32, u32), gravity: Vec3, 
 }
 
 /// Stores `c`'s forces and stiffness in `contact`, for the next step's warm start.
-pub(super) fn give_back(c: &Constraint, contact: &mut Contact) {
-    for (p, q) in contact.points[..c.count].iter_mut().zip(&c.points) {
+pub(super) fn give_back(c: &Constraint, points: &[Point], contact: &mut Contact) {
+    for (p, q) in contact.points.iter_mut().zip(points) {
         p.normal_impulse = q.lambda.x;
         p.tangent_impulse = c.basis[1] * q.lambda.y + c.basis[2] * q.lambda.z;
         p.penalty = [q.k.x, q.k.y.max(q.k.z)];
@@ -512,6 +536,9 @@ pub(super) struct Floors {
     grip: f32,
 }
 
+/// The constraint for contact `c`, whose points go in `out` from place `first` on.
+/// Note: places in `out` past the contact's points get empty ones.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn prepare(
     c: &Contact,
     contact: u32,
@@ -519,11 +546,12 @@ pub(super) fn prepare(
     b: u32,
     (pa, pb): (Vec3, Vec3),
     floors: &Floors,
+    first: u32,
+    out: &mut [MaybeUninit<Point>],
 ) -> Constraint {
     let n = c.normal;
     let (t1, t2) = n.any_orthonormal_pair();
-    let mut points = [Point::default(); 4];
-    for (p, src) in points.iter_mut().zip(&c.points[..c.count]) {
+    for (p, src) in out.iter_mut().zip(&c.points[..c.count]) {
         let gap = src.separation + SLOP;
         // Note: only an overlap is eased out, so a gap still closes in one step.
         let c0 = if gap < 0.0 { gap * (1.0 - ALPHA) } else { gap };
@@ -535,10 +563,10 @@ pub(super) fn prepare(
             src.tangent_impulse.dot(t2),
         ) * (ALPHA * GAMMA);
         lambda.x = lambda.x.max(-kn * CARRY_GAP);
-        *p = Point {
+        p.write(Point {
             ra: src.position - pa,
             rb: src.position - pb,
-            c0: Vec3::new(c0, 0.0, 0.0),
+            c0,
             lambda,
             k: Vec3::new(kn, kt, kt),
             grip: if src.normal_impulse < 0.0 {
@@ -546,7 +574,10 @@ pub(super) fn prepare(
             } else {
                 floors.grip
             },
-        };
+        });
+    }
+    for p in out.iter_mut().skip(c.count) {
+        p.write(Point::default());
     }
     let roll = Roll {
         lambda: Vec2::new(c.rolling_impulse.dot(t1), c.rolling_impulse.dot(t2)) * (ALPHA * GAMMA),
@@ -560,8 +591,8 @@ pub(super) fn prepare(
         friction: c.friction,
         rolling: c.rolling,
         roll,
-        points,
-        count: c.count,
+        first,
+        count: c.count as u32,
     }
 }
 
@@ -574,9 +605,20 @@ pub(super) struct Edge {
 }
 
 /// The constraint at an edge's end.
-fn constraint(cs: &Placed<Constraint>, end: u32) -> &Constraint {
+fn constraint<'a>(
+    cs: &'a Placed<Constraint>,
+    ps: &'a Placed<Point>,
+    end: u32,
+) -> (&'a Constraint, &'a [Point]) {
+    let (team, j) = place(end);
+    let c = &cs.part(team)[j];
+    (c, &ps.part(team)[c.points()])
+}
+
+/// The team and place of the constraint at an edge's end.
+fn place(end: u32) -> (usize, usize) {
     let team = (end >> 1) & ((1 << TEAM_BITS) - 1);
-    &cs.part(team as usize)[(end >> (TEAM_BITS + 1)) as usize]
+    (team as usize, (end >> (TEAM_BITS + 1)) as usize)
 }
 
 /// Lists each solved body's constraints in its team's part of `edges`, and where each list starts in `offsets`.
@@ -669,8 +711,12 @@ fn adjacency(
         par::split(range.len(), par::BODIES, |r| {
             for j in r {
                 // SAFETY: each body's list is its own range.
-                unsafe { out[t].slice(off[j] as usize..off[j + 1] as usize) }
-                    .sort_unstable_by_key(|e| (constraint(cs, e.end).contact, e.end & 1));
+                unsafe { out[t].slice(off[j] as usize..off[j + 1] as usize) }.sort_unstable_by_key(
+                    |e| {
+                        let (team, j) = place(e.end);
+                        (cs.part(team)[j].contact, e.end & 1)
+                    },
+                );
             }
         });
     });
@@ -792,7 +838,7 @@ pub(super) fn step_body<'a>(
     m: &Mover,
     k: u32,
     read: &impl Fn(u32) -> Delta,
-    constraint: &impl Fn(u32) -> &'a Constraint,
+    constraint: &impl Fn(u32) -> (&'a Constraint, &'a [Point]),
     edges: &[Edge],
     inv_h2: f32,
 ) -> Delta {
@@ -804,7 +850,7 @@ pub(super) fn step_body<'a>(
     let mut g_lin = Vec3A::from(xk.p - m.target.p) * mh;
     let mut g_ang = ang * Vec3A::from(xk.r - m.target.r);
     for &Edge { end: e, other } in edges {
-        let c = constraint(e);
+        let (c, points) = constraint(e);
         let is_b = e & 1 == 1;
         let xo = read(other);
         let (xa, xb) = if is_b { (xo, xk) } else { (xk, xo) };
@@ -814,7 +860,7 @@ pub(super) fn step_body<'a>(
         // Note: the linear and cross blocks are linear in each point's stiffness and arm, so they sum per row first.
         let (mut ks, mut kr, mut fs, mut torque) =
             (Vec3A::ZERO, [Vec3A::ZERO; 3], Vec3A::ZERO, Vec3A::ZERO);
-        for p in &c.points[..c.count] {
+        for p in points {
             let err = c.error(p, xa, xb);
             let (f, _) = c.force(p, err);
             let mut k = Vec3A::from(p.k);
@@ -855,14 +901,13 @@ pub(super) fn step_body<'a>(
     }
 }
 
-pub(super) fn update_dual(c: &mut Constraint, read: &impl Fn(u32) -> Delta) {
+pub(super) fn update_dual(c: &mut Constraint, points: &mut [Point], read: &impl Fn(u32) -> Delta) {
     let (xa, xb) = (read(c.a), read(c.b));
     let mut normal = 0.0;
-    for i in 0..c.count {
-        let err = c.error(&c.points[i], xa, xb);
-        let (f, held) = c.force(&c.points[i], err);
+    for p in points {
+        let err = c.error(p, xa, xb);
+        let (f, held) = c.force(p, err);
         normal -= f.x;
-        let p = &mut c.points[i];
         p.lambda = f.into();
         if f.x < 0.0 {
             p.k.x = (p.k.x + BETA * err.x.abs()).min(K_MAX);

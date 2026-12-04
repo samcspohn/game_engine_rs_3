@@ -11,6 +11,7 @@ impl Drop for Done
 impl Default for Placed<T>
 impl Placed<T>
   pub fn fill(&mut self, lens: &[usize], work: Work, f: impl Fn(usize, usize) -> T + Sync)
+  pub unsafe fn write_all(&mut self, lens: &[usize], write: impl FnOnce(&[Shared<'_, MaybeUninit<T>>]))
   pub fn part(&self, t: usize) -> &[T]
   pub fn shared(&mut self) -> Vec<Shared<'_, T>>
 impl Shared<'a, T>

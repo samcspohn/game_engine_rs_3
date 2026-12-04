@@ -961,13 +961,17 @@ slides about 6 m.
   count. Only a body ranked below one that changed can change next round,
   so after the first round only those are looked at. The colors follow from
   the ranks alone, so they come out the same.
-- **Memory.** A contact point is 60 bytes, against about 226 in `native`.
+- **Memory.** A constraint is a 76-byte header, and its points are kept
+  apart at 56 bytes each, against about 226 bytes a point in `native`.
+  `avbd` keeps 4 places a constraint, filled or not, and `islands` keeps only
+  the points a contact has
+  ([prepare](physics-million-awake.md#prepare)).
 - **The body pass is most of the step.** At 1M boxes its six iterations
   took 102 ms of a 234 ms step, against 4 ms for the six dual updates over
   the same contacts. So it was waiting and computing, not streaming memory.
   - A body's constraints sit at random places, and loading them was a fifth
     of its time. The loop now prefetches the constraints of the body two
-    ahead in its list, and a constraint keeps its header before its points.
+    ahead in its list, both the header and its 4 point places.
     That made 102 ms into 85 ms. Prefetching further ahead, or the
     neighbours' positions too, did not help.
   - The body's own position is read once, and each constraint reads only

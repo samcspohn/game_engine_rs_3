@@ -188,12 +188,12 @@ At 1M boxes over the first 100 steps, nearly all awake, in ms per step:
 
 | | `avbd` | `islands` | `islands-async` |
 |---|---|---|---|
-| 1,024 piles, mean step | 154 | 116 | 119 |
-| 1,024 piles, last quarter | 240 | 168 | 170 |
-| 1,024 piles, solve | 76 | 26 | 25 |
-| one pile, mean step | 205 | 169 | 135 |
-| one pile, last quarter | 450 | 364 | 267 |
-| one pile, solve | 99 | 61 | 27 |
+| 1,024 piles, mean step | 148 | 119 | 120 |
+| 1,024 piles, last quarter | 230 | 166 | 170 |
+| 1,024 piles, solve | 70 | 26 | 26 |
+| one pile, mean step | 209 | 149 | 136 |
+| one pile, last quarter | 470 | 291 | 255 |
+| one pile, solve | 103 | 44 | 27 |
 
 `avbd`'s solve here is its coloring, body pass, team edge and dual update.
 `islands`' solve is its body sweeps and dual updates, and it needs no coloring
@@ -201,32 +201,76 @@ of bodies.
 
 - **Separate piles cost nothing to keep exact.** No pile is cut, so no block
   has a seam, and the two modes give the same result to the bit.
-- **One huge pile costs 2.2× in the solve to keep exact**, 34 ms a step, or a
-  quarter of the step. Each iteration runs one phase per block color, and a
-  phase lasts as long as its slowest block. Async has no phases.
+- **One huge pile costs 1.6× in the solve to keep exact**, 17 ms a step, or
+  about a ninth of the step. Each iteration runs one phase per block color,
+  and a phase lasts as long as its slowest block. Async has no phases. The
+  gap was 2.2× before [prepare](#prepare) shrank the constraints, because
+  exact mode reads them back from memory once per phase.
 - **Async drives boxes through the floor when seams are dense.** With blocks
-  of 128 bodies, 1,836 of the one pile's boxes fell through by step 100.
-  Exact mode lost none at any size.
+  of 128 bodies, 1,836 of the one pile's boxes fell through by step 100. At
+  512, 0 to 2 fall through, varying run to run. Exact mode lost none at any
+  size.
 
-| One pile, block size | `islands` solve | `islands-async` solve | async below
-the floor | |---|---|---|---| | 2048 | 161 ms | 31 ms | 0 | | 512 | 61 ms | 28
-ms | 1 | | 128 | 51 ms | 32 ms | 1,836 |
+Before prepare shrank the constraints, on one pile:
+
+| Block size | `islands` solve | `islands-async` solve | async below the floor |
+|---|---|---|---|
+| 2048 | 161 ms | 31 ms | 0 |
+| 512 | 61 ms | 28 ms | 1 |
+| 128 | 51 ms | 32 ms | 1,836 |
 
 - **Piles fall asleep sooner.** At step 200 of the 1,024-pile bench, 250k
   boxes were awake against 687k in `avbd`. So the settled quarter of a
   300-step run took 41 ms against `avbd`'s 93. A block's bodies are solved
   in order, so each sweep reaches further than one color's pass. The piles
   stand about 2% lower, with 509k boxes above 1.2 m against 520k.
-- **What is left.** Prepare is now the largest solve phase, at 30 ms on the
-  piles and 48 ms on one pile. It is still `avbd`'s contact copy and warm
-  start, and it is the next target, with the narrowphase moved per island.
+
+### Prepare
+
+Prepare is everything between the contacts and the first sweep. It took 40 ms
+on the 1,024 piles and 57 ms on one pile, and now takes 31 and 43.
+
+| ms per step, piles / one pile | Before | After |
+|---|---|---|
+| Islands and blocks | 7.0 / 6.7 | 9.3 / 8.7 |
+| Movers and poses | 7.5 / 7.8 | 3.1 / 3.4 |
+| Seam entries and their sort | 8.6 / 6.5 | 7.1 / 5.5 |
+| Constraints, points and edges | 16.7 / 35.5 | 11.5 / 25.4 |
+
+- **Each body is read once.** A `Body` is about 190 bytes at a random place,
+  and prepare read each awake one four times: whether it is solved, its
+  mover, its pose, and its position for each of its constraints. One pass now
+  copies what the step needs into an array in tree order. Movers, poses and
+  positions are filled from it in block order, where the constraints read
+  them.
+- **Only real points are stored.** A constraint used to hold 4 points, 336
+  bytes in all. On the one pile 88% of constraints have one point, and on the
+  piles 42% do. So the header (76 bytes) and the points (56 bytes each, now
+  with one float of starting error, since the tangents' was always zero) sit
+  in separate arrays. That took the one pile's solve from 61 to 44 ms too,
+  because the sweeps read less. `avbd` keeps 4 places a constraint, so its
+  results and speed are unchanged.
+- **One pass per block.** A seam entry carries its contact's point count and
+  how many of its ends are in its block. So each block's share of points and
+  edges is known before anything is built, and each block then writes its
+  constraints, points, edges and offsets in one go, on its team's node.
+  `Placed::write_all` sizes the parts and hands out their room unwritten, so
+  nothing is written twice.
+- **Tried and dropped.** Keeping each contact's two slots in contact order,
+  and finding contacts from a cursor rather than a binary search, changed
+  nothing.
+- **What is left.** Building still reads each 272-byte contact, and most of
+  its time is the first touch of each one. The rest is about a dozen passes
+  of 1 to 3 ms each. Making the narrowphase write constraints itself, per
+  island, would remove the contact read and most of those passes.
 
 ## Experiments before building
 
 1. Count L3, local DRAM and remote DRAM fills in the body pass with Zen 3's
    `ls_dmnd_fills_from_sys.*` events.
-2. Store only a constraint's real points and time the body pass. If it falls
-   with the bytes, memory is the limit.
+2. Done for `islands`, see [prepare](#prepare). The one pile's solve fell
+   from 61 to 44 ms with the bytes in exact mode, and not at all in async
+   mode, whose blocks stay in cache.
 3. Time the 1M bench at 1 iteration and at 6. If each extra iteration costs
    as much as the first, the passes stream from DRAM.
 4. Count island sizes on the bench and on `--terrain` while the piles fall.

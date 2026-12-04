@@ -35,9 +35,10 @@
 - physics: `avbd` ignores restitution, so nothing bounces
 - physics: run the experiments in the physics-million-awake note
 - physics: `islands` finds islands after the narrowphase, so contacts aren't
-  made per island yet, and its prepare takes 30–48 ms at 1M
+  made per island yet, and its prepare takes 31–43 ms at 1M
 - physics: `islands` on one huge pile waits once per block color per
-  iteration, 2.2× the solve of `islands-async`
+  iteration, 1.6× the solve of `islands-async`
+- physics: `avbd` keeps 4 point places per constraint, filled or not
 - physics: `islands-async` drives boxes through the floor with blocks of 128
 - physics: `avbd` doesn't pin sticking contact points, the paper's static
   friction aid

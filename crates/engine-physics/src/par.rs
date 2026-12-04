@@ -2,6 +2,7 @@
 
 use std::cell::Cell;
 use std::marker::PhantomData;
+use std::mem::MaybeUninit;
 use std::ops::Range;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -381,6 +382,33 @@ impl<T: Send + Sync> Placed<T> {
             }
             fill_into(part, lens[t], work, |j| f(t, j));
         });
+    }
+
+    /// Sizes team `t`'s part to `lens[t]` items and hands `write` each part's room, so nothing is written twice.
+    /// SAFETY: `write` must write every item of every part.
+    pub unsafe fn write_all(
+        &mut self,
+        lens: &[usize],
+        write: impl FnOnce(&[Shared<'_, MaybeUninit<T>>]),
+    ) {
+        assert_eq!(lens.len(), teams().len(), "one length per team");
+        self.parts.resize_with(lens.len(), Vec::new);
+        for (t, part) in self.parts.iter_mut().enumerate() {
+            part.clear();
+            if part.capacity() < lens[t] {
+                part.reserve(lens[t]);
+                place(part, t);
+            }
+        }
+        let room: Vec<_> = (self.parts.iter_mut().zip(lens))
+            .map(|(p, &n)| Shared::new(&mut p.spare_capacity_mut()[..n]))
+            .collect();
+        write(&room);
+        drop(room);
+        for (part, &n) in self.parts.iter_mut().zip(lens) {
+            // SAFETY: the caller wrote every item.
+            unsafe { part.set_len(n) };
+        }
     }
 
     pub fn part(&self, t: usize) -> &[T] {

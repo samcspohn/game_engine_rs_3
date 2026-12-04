@@ -308,7 +308,7 @@ fn curve_order(items: &[Item], sort: &mut Sort, out: &mut Vec<Item>) {
         let q = ((items[i].0.center() - lo) * scale).as_uvec3();
         (spread(q.x) | spread(q.y) << 1 | spread(q.z) << 2, i as u32)
     });
-    radix_sort(sort);
+    radix_sort(sort, 30);
     par::fill_into(out, items.len(), par::BODIES, |i| {
         items[sort.keys[i].1 as usize]
     });
@@ -325,8 +325,9 @@ fn spread(x: u32) -> u32 {
 /// Bits sorted per pass, so the 30-bit curve keys take three passes.
 const DIGIT: u32 = 10;
 
-/// Sorts by the first field and keeps equal keys in order, so the result doesn't depend on the thread count.
-pub(super) fn radix_sort(sort: &mut Sort) {
+/// Sorts by the first field's low `bits`, at most 30, and keeps equal keys in order.
+/// So the result doesn't depend on the thread count.
+pub(super) fn radix_sort(sort: &mut Sort, bits: u32) {
     let Sort {
         keys,
         spare: out,
@@ -341,7 +342,8 @@ pub(super) fn radix_sort(sort: &mut Sort) {
         per_thread: 1,
     };
     out.resize(n, (0, 0));
-    for shift in (0..30).step_by(DIGIT as usize) {
+    assert!(bits <= 30, "a key of {bits} bits");
+    for shift in (0..bits).step_by(DIGIT as usize) {
         let digit = |k: &(u32, u32)| (k.0 >> shift) as usize & (DIGITS - 1);
         let src = &*keys;
         let part = |c: usize| &src[c * CHUNK..((c + 1) * CHUNK).min(n)];
@@ -491,7 +493,7 @@ mod tests {
             keys,
             ..Sort::default()
         };
-        radix_sort(&mut sort);
+        radix_sort(&mut sort, 30);
         let keys = sort.keys;
         assert!(keys == want);
     }
