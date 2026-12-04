@@ -68,6 +68,9 @@ struct Point {
     c0: Vec3,
     lambda: Vec3,
     k: Vec3,
+    /// The normal force friction is bounded by, fixed for the step.
+    /// Note: friction that followed the overshooting mid-solve force braked too hard.
+    grip: f32,
 }
 
 /// Against the bodies turning about the two tangents, from zero at the start of the step.
@@ -131,7 +134,9 @@ impl Constraint {
     fn force(&self, p: &Point, c: Vec3A) -> (Vec3A, bool) {
         let mut f = Vec3A::from(p.k) * c + Vec3A::from(p.lambda);
         f.x = f.x.min(0.0);
-        let bound = -f.x * self.friction;
+        // Note: a resting contact opens in some iterations, so friction ends only past a slop.
+        let grip = if c.x < 2.0 * SLOP { p.grip } else { 0.0 };
+        let bound = grip * self.friction;
         let len = (f.y * f.y + f.z * f.z).sqrt();
         if len <= bound {
             return (f, true);
@@ -286,6 +291,14 @@ pub(super) fn solve(
         };
         contacts.range(r).map(|(_, c)| team(c)).collect()
     });
+    let points_on = par::fill(n, par::BODIES, |_| AtomicU32::new(0));
+    par::split(contacts.len(), par::BODIES, |r| {
+        for (_, c) in contacts.range(r) {
+            for end in [c.a, c.b] {
+                points_on[slot[end as usize] as usize].fetch_add(c.count as u32, Ordering::Relaxed);
+            }
+        }
+    });
     let contacts_now = &*contacts;
     let mut picks: Vec<Vec<(u32, &Contact)>> = vec![Vec::new(); teams];
     {
@@ -306,11 +319,20 @@ pub(super) fn solve(
         let (a, b) = (slot[c.a as usize], slot[c.b as usize]);
         let at = (bodies[c.a as usize].position, bodies[c.b as usize].position);
         let (ma, mb) = (mover(a as usize).mass, mover(b as usize).mass);
-        let lighter = match ma > 0.0 && mb > 0.0 {
-            true => ma.min(mb),
-            false => ma.max(mb),
+        let light = if mb > 0.0 && (ma == 0.0 || mb < ma) {
+            b
+        } else {
+            a
         };
-        prepare(c, i, a, b, at, (lighter / (dt * dt)).max(K_MIN))
+        let lighter = mover(light as usize).mass;
+        let share = 1.0 / points_on[light as usize].load(Ordering::Relaxed).max(1) as f32;
+        let least = (lighter / (dt * dt)).max(K_MIN);
+        let floors = Floors {
+            normal: least,
+            tangent: (least * share).max(K_MIN),
+            grip: lighter * gravity.length() * share,
+        };
+        prepare(c, i, a, b, at, &floors)
     });
     adjacency(edge_parts, offsets, constraints, &cut, &solved);
     laps.lap("avbd prepare");
@@ -463,15 +485,24 @@ pub(super) fn solve(
     laps.lap("avbd finish");
 }
 
-/// `least` is the stiffness a contact starts from, the lighter body's mass over the step squared.
-/// Note: from `K_MIN` a new contact took most of the iterations to stiffen, so a box landing on a column skidded off.
+/// What a contact starts from, set by the lighter body and shared over its contact points.
+struct Floors {
+    /// The lighter body's mass over the step squared.
+    /// Note: from `K_MIN` a new contact took most of the iterations to stiffen, so a box landing on a column skidded off.
+    normal: f32,
+    /// Note: at the normal's floor on each point, a Newton step applied a fifth of the friction.
+    tangent: f32,
+    /// The weight the contact's friction is bounded by when it carries no normal force.
+    grip: f32,
+}
+
 fn prepare(
     c: &Contact,
     contact: u32,
     a: u32,
     b: u32,
     (pa, pb): (Vec3, Vec3),
-    least: f32,
+    floors: &Floors,
 ) -> Constraint {
     let n = c.normal;
     let (t1, t2) = n.any_orthonormal_pair();
@@ -480,7 +511,8 @@ fn prepare(
         let gap = src.separation + SLOP;
         // Note: only an overlap is eased out, so a gap still closes in one step.
         let c0 = if gap < 0.0 { gap * (1.0 - ALPHA) } else { gap };
-        let [kn, kt] = src.penalty.map(|k| (GAMMA * k).clamp(least, K_MAX));
+        let kn = (GAMMA * src.penalty[0]).clamp(floors.normal, K_MAX);
+        let kt = (GAMMA * src.penalty[1]).clamp(floors.tangent, K_MAX);
         let mut lambda = Vec3::new(
             src.normal_impulse,
             src.tangent_impulse.dot(t1),
@@ -493,6 +525,11 @@ fn prepare(
             c0: Vec3::new(c0, 0.0, 0.0),
             lambda,
             k: Vec3::new(kn, kt, kt),
+            grip: if src.normal_impulse < 0.0 {
+                -src.normal_impulse
+            } else {
+                floors.grip
+            },
         };
     }
     let roll = Roll {

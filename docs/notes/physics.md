@@ -917,6 +917,34 @@ step per frame with 6 iterations and no substeps.
   slide. But it shrank the Newton step's stiffness while the force stayed
   at its bound, so 24 iterations threw the pile apart, and together with
   the starting stiffness it braked a slide to 4.3 m. So it was dropped.
+- **Friction at any step.** At 1/30 a box slid 6.9 m against 5.9 m, though its
+  contact held the full normal force and friction. Every point started at the
+  body's starting stiffness, so 4 points made the Newton step 5 times the
+  body's own, and 6 iterations applied about three quarters of the slowing. On
+  a mesh a box touched 22 points and slowed at a quarter of μg. 24 iterations
+  fixed it at every step. Three changes fixed it at 6:
+  - A point's tangent stiffness starts from the lighter body's floor shared
+    over all its contact points.
+  - Friction is bounded by the normal force the point ended last step with,
+    or by the lighter body's weight shared the same way for a new contact.
+    A new contact let the box fall through its slop in the first iteration,
+    and then pushed back at 12 times its weight. Friction that followed it
+    braked at twice μg.
+  - Friction lasts until a contact has parted by a slop, because a resting
+    contact opens in some iterations. Dropping it there slid a box 6.4 m.
+
+  | slide, friction says 5.89 m | 1/24 | 1/30 | 1/60 | 1/120 |
+  |---|---|---|---|---|
+  | before | 5.95 | 6.88 | 7.42 | 7.94 |
+  | after | 5.74 | 5.78 | 5.86 | 5.72 |
+
+At 1/30, 100 piles of 1,000 settle with none awake against 6, and their
+settled step went from 0.57 to 0.40 ms. 1M boxes in 1,024 piles end with 712
+awake against 1,011, at 5.2 ms against 10.5, but 1 went through the floor.
+Sharing the normal floor too also fixed a new contact's first step, but left
+44,066 of the 1M awake. A box sliding over a mesh still brakes too hard at
+1/60 and below, stopping at 4.9 m at 1/60 and 4.4 m at 1/120, where `native`
+slides about 6 m.
 - **An open contact** adds only the stiffness that cancels its force, as in
   the paper's equation 14. Leaving it out let a resting body fall freely in
   every other iteration, and a capsule sank through the ground.
@@ -999,9 +1027,8 @@ sleeps at 8.8 mm. Other fixes cost elsewhere:
 - α of 0.9 hopped a box sliding over mesh seams 19 cm. Using it only between
   bodies under 0.05 m/s left 71 of 100,000 boxes awake at 75 s against 6.
 
-At 1/30 a sliding box is braked at only 82% of μg, though its contact holds
-the full normal force and friction. It is 77% at 1/60 and 94% at 1/24, so
-the slide fix above holds only at 1/24.
+At 1/30 the slide fix above stopped holding, see
+**Friction at any step** in [The avbd backend](#the-avbd-backend).
 
 On that stack `native` topples, and its top box lands 14.5 m away. `avbd`
 stands, sinking about 7 mm per contact. Settled pile times in the bench, on

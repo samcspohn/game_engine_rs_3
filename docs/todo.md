@@ -26,8 +26,8 @@
   bodies
 - physics: per-object sleep, so a jostle wakes only the sleepers the motion
   reaches, see the physics note
-- physics: at a 1/30 step `avbd` slides a box 6.9 m where friction stops it at
-  5.9 m, and hops 2.5 cm on a mesh seam. Both pass at 1/24, see the physics note
+- physics: `avbd` brakes a box sliding over a mesh too hard at 1/60 and below,
+  4.4 m at 1/120 where `native` slides 6 m
 - physics: one box in 1M fell through the floor in `avbd`, at step 480 of a
   1,024-pile drop
 - physics: pair search takes 12 ms more on the 1M bench's `--terrain`, from
