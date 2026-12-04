@@ -9,16 +9,21 @@ pub mod backend;
 mod components;
 mod native;
 mod par;
+mod push;
+mod query;
 #[cfg(feature = "rapier")]
 mod rapier;
 mod system;
 
 pub use backend::{
-    BodyDesc, BodyKind, GRAVITY, PhysicsBackend, Shape, ShapeDesc, TriMesh, backends, register,
+    BodyDesc, BodyKind, GRAVITY, PhysicsBackend, Pushed, Shape, ShapeDesc, TriMesh, backends,
+    register,
 };
 pub use components::{
     BoxCollider, CapsuleCollider, MeshCollider, RigidBody, SphereCollider, Surface,
 };
+pub use push::{add_force, add_impulse, add_torque, set_velocity};
+pub use query::{Hit, raycast, velocity};
 pub use system::{Physics, STEP, set_step_size, speed, step_size, steps_per_second};
 
 pub fn register_components() {

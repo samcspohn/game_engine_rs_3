@@ -382,6 +382,12 @@ impl World {
         *slot = systems;
     }
 
+    /// Runs every component's `physics_update` for a step of `dt`. The world's physics calls it.
+    pub fn physics_update(&self, dt: f32) {
+        let bitmap_tasks = parallel::bitmap_task_layout(self.hierarchy.len().div_ceil(32));
+        self.registry.physics_update_all(dt, self, bitmap_tasks);
+    }
+
     pub fn add_system(&self, system: impl System + 'static) {
         self.systems.lock().push(Box::new(system));
     }

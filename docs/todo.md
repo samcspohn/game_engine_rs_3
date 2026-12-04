@@ -63,7 +63,11 @@
 - no written Vulkan feature floor, and no clean failure below it
 - no asset cooking: no transcode, pre-bake or pack file
 - no PhysX physics backend yet
-- no physics queries (raycasts), joints or collision events
+- no shape casts, overlap queries, joints or collision events
+- rapier has no queries, because only `native` hands out a snapshot
+- pushes made to a world with no bodies are kept until it gets one
+- body changes reach `native` one step late, after the step that was already
+  prepared
 - Windows doesn't find the GPU's NUMA node, so `ENGINE_GPU_NODE_AFFINITY=1`
   does nothing there
 - engine-render doesn't build on Windows, because `debug_input` uses Unix

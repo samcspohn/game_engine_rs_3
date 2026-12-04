@@ -4,7 +4,7 @@ use glam::{Quat, Vec3};
 use rapier3d::math::{Pose, Rotation, Vector};
 use rapier3d::prelude::*;
 
-use crate::backend::{BodyDesc, BodyKind, PhysicsBackend, Shape};
+use crate::backend::{BodyDesc, BodyKind, PhysicsBackend, Pushed, Shape};
 
 pub(crate) fn make() -> Box<dyn PhysicsBackend> {
     let mut world = PhysicsWorld::new();
@@ -112,6 +112,21 @@ impl PhysicsBackend for Rapier {
         if let Some(rb) = self.world.bodies.get_mut(*h) {
             rb.set_next_kinematic_position(pose(position, rotation));
         }
+    }
+
+    fn push(&mut self, key: u32, pushed: Pushed) {
+        let Some(Some(h)) = self.handles.get(key as usize) else {
+            return;
+        };
+        let Some(rb) = self.world.bodies.get_mut(*h).filter(|rb| rb.is_dynamic()) else {
+            return;
+        };
+        if let Some((l, a)) = pushed.velocity {
+            rb.set_linvel(vector(l), true);
+            rb.set_angvel(vector(a), true);
+        }
+        rb.apply_impulse(vector(pushed.impulse.0), true);
+        rb.apply_torque_impulse(vector(pushed.impulse.1), true);
     }
 
     fn step(&mut self, dt: f32) {

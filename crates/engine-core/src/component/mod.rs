@@ -77,6 +77,13 @@ pub trait Component: Export {
     /// holding its [`WorldHandle`](crate::WorldHandle). Locking another
     /// component from here is fine — two locking *each other* is not.
     fn update(&mut self, _dt: f32, _transform: &Transform, _world: &World) {}
+
+    /// Whether [`Component::physics_update`] is called.
+    const HAS_PHYSICS_UPDATE: bool = false;
+
+    /// Called once before each physics step, with the step as `dt`, in a world with physics.
+    /// Physics queries here read the state the step starts from, and pushes act in that step.
+    fn physics_update(&mut self, _dt: f32, _transform: &Transform, _world: &World) {}
 }
 
 // ---------------------------------------------------------------------------
@@ -324,6 +331,13 @@ where
             );
         }
     }
+
+    pub fn physics_update(&self, dt: f32, world: &World, bitmap_tasks: BitmapTaskLayout) {
+        if T::HAS_PHYSICS_UPDATE {
+            let update = |c: &mut T, t: &Transform| c.physics_update(dt, t, world);
+            self.par_iter(update, world.hierarchy(), bitmap_tasks);
+        }
+    }
 }
 
 impl<T> Drop for ComponentStorage<T> {
@@ -398,6 +412,9 @@ impl<T: Component + Clone + Send + Sync + 'static> ComponentStorageTrait for Com
             p.get_mut(name).unwrap().stop();
         }
     }
+    fn physics_update(&self, dt: f32, world: &World, bitmap_tasks: BitmapTaskLayout) {
+        ComponentStorage::physics_update(self, dt, world, bitmap_tasks);
+    }
     fn clone_from_other(
         &mut self,
         other: &dyn ComponentStorageTrait,
@@ -439,6 +456,7 @@ trait ComponentStorageTrait {
         bitmap_tasks: BitmapTaskLayout,
         perf: &mut Option<HashMap<String, PerfCounter>>,
     );
+    fn physics_update(&self, dt: f32, world: &World, bitmap_tasks: BitmapTaskLayout);
     /// Clone component `src_idx` from `other` into slot `dst_idx` of `self`,
     /// then call `init` on the clone.
     fn clone_from_other(
@@ -617,6 +635,12 @@ impl ComponentRegistry {
     ) {
         for storage in &self.storages {
             storage.update(dt, world, bitmap_tasks, perf);
+        }
+    }
+
+    pub fn physics_update_all(&self, dt: f32, world: &World, bitmap_tasks: BitmapTaskLayout) {
+        for storage in &self.storages {
+            storage.physics_update(dt, world, bitmap_tasks);
         }
     }
 }

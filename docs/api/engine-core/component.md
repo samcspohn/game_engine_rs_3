@@ -19,6 +19,7 @@ impl ComponentStorage<T>
   pub fn iter(&self) -> impl Iterator<Item = (u32, &Mutex<T>)>
   pub fn first_index(&self) -> Option<u32>
   pub fn _update(&self, dt: f32, world: &World, bitmap_tasks: BitmapTaskLayout)
+  pub fn physics_update(&self, dt: f32, world: &World, bitmap_tasks: BitmapTaskLayout)
 impl Drop for ComponentStorage<T>
 impl ComponentStorageTrait for ComponentStorage<T>
 impl std::hash::Hasher for TypeIdHasher
@@ -28,6 +29,7 @@ impl ComponentRegistry
   pub fn get_storage<T: Component + Send + Sync + 'static>(&self) -> Option<&ComponentStorage<T>>
   pub fn inspect(&self, idx: u32, mut f: impl FnMut(&mut dyn Export))
   pub fn update_all(&self, dt: f32, world: &World, bitmap_tasks: BitmapTaskLayout, perf: &mut Option<HashMap<String, PerfCounter>>)
+  pub fn physics_update_all(&self, dt: f32, world: &World, bitmap_tasks: BitmapTaskLayout)
 impl Default for ComponentRegistry
 pub struct Entity
   pub id: u32
@@ -85,6 +87,7 @@ impl World
   pub fn get_component<T>(&self, entity: Entity) -> Option<&Mutex<T>> where T: Component + Send + Sync + 'static,
   pub fn get_all_components<T>(&self) -> impl Iterator<Item = (EntityView<'_>, &Mutex<T>)> where T: Component + Send + Sync + 'static,
   pub fn get(&self, path: &(impl Lookup + ?Sized)) -> Option<EntityView<'_>>
+  pub fn physics_update(&self, dt: f32)
   pub fn add_system(&self, system: impl System + 'static)
   pub fn system_mut<S: System>(&mut self) -> Option<&mut S>
 pub struct EntityView<'a>

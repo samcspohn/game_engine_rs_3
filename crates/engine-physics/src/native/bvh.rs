@@ -7,7 +7,7 @@ use glam::{Vec3, Vec4};
 use crate::par::{self, Shared};
 
 #[derive(Clone, Copy, Debug)]
-pub(super) struct Aabb {
+pub(crate) struct Aabb {
     pub min: Vec3,
     pub max: Vec3,
 }
@@ -36,6 +36,13 @@ impl Aabb {
 
     pub fn overlaps(&self, o: &Self) -> bool {
         self.min.cmple(o.max).all() && o.min.cmple(self.max).all()
+    }
+
+    /// How far along a ray from `origin` it enters the box, if before `max`. `inv` is one over its direction.
+    pub fn enter(&self, origin: Vec3, inv: Vec3, max: f32) -> Option<f32> {
+        let (a, b) = ((self.min - origin) * inv, (self.max - origin) * inv);
+        let near = a.min(b).max_element().max(0.0);
+        (near <= a.max(b).min_element().min(max)).then_some(near)
     }
 
     fn center(&self) -> Vec3 {
@@ -88,7 +95,7 @@ type Item = (Aabb, u32);
 
 /// Note: every buffer is kept from step to step, because fresh ones cost as much as the sort in page faults.
 #[derive(Default)]
-pub(super) struct Bvh {
+pub(crate) struct Bvh {
     nodes: Vec<Node>,
     items: Vec<Item>,
     unsorted: Vec<Item>,
@@ -199,6 +206,41 @@ impl Bvh {
                 for (b, id) in &self.items[range] {
                     if b.overlaps(aabb) {
                         f(b, *id);
+                    }
+                }
+            } else {
+                stack[top] = n.first;
+                stack[top + 1] = at + 1;
+                top += 2;
+            }
+        }
+    }
+
+    /// Calls `f` with each item whose box a ray enters before `max`, and `f` returns `max` lowered to its hit.
+    pub fn ray(
+        &self,
+        origin: Vec3,
+        direction: Vec3,
+        mut max: f32,
+        mut f: impl FnMut(u32, f32) -> f32,
+    ) {
+        if self.nodes.is_empty() {
+            return;
+        }
+        let inv = direction.recip();
+        let mut stack = [0u32; 64];
+        let mut top = 1;
+        while top > 0 {
+            top -= 1;
+            let at = stack[top];
+            let n = self.nodes[at as usize];
+            if n.aabb.enter(origin, inv, max).is_none() {
+                continue;
+            }
+            if n.count & INTERNAL == 0 {
+                for (b, id) in &self.items[n.first as usize..(n.first + n.count) as usize] {
+                    if b.enter(origin, inv, max).is_some() {
+                        max = f(*id, max);
                     }
                 }
             } else {

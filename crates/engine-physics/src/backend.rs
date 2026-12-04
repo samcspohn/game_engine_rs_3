@@ -72,7 +72,17 @@ pub trait PhysicsBackend: Send {
     /// Note: a key with no body is ignored.
     fn remove(&mut self, key: u32);
     fn set_kinematic_pose(&mut self, key: u32, position: Vec3, rotation: Quat);
+    /// Note: only a dynamic body is pushed, and a key with no body is ignored.
+    fn push(&mut self, key: u32, pushed: Pushed);
+    /// Note: a step prepares itself when `prepare` wasn't called since the last change.
     fn step(&mut self, dt: f32);
+    /// Readies the next step of `dt` after this step's body changes, and what `snapshot` hands out.
+    fn prepare(&mut self, _dt: f32) {}
+    /// What queries read until the next snapshot. The one before must be dropped by then.
+    /// Note: a backend without queries makes none.
+    fn snapshot(&mut self) -> Option<crate::query::Snapshot> {
+        None
+    }
     /// Fills `out` with the key and pose of each dynamic body the last step may have moved.
     fn moved(&self, out: &mut Vec<(u32, Vec3, Quat)>);
     fn len(&self) -> usize;
@@ -81,6 +91,15 @@ pub trait PhysicsBackend: Send {
     fn phases(&mut self) -> Vec<(&'static str, Duration)> {
         Vec::new()
     }
+}
+
+/// One body's pushes since its last step.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Pushed {
+    /// The velocity and spin set before the impulse is added.
+    pub velocity: Option<(Vec3, Vec3)>,
+    /// Linear and angular, with each force already multiplied by the step.
+    pub impulse: (Vec3, Vec3),
 }
 
 #[derive(Clone, Copy)]

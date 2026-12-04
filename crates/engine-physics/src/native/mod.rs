@@ -15,16 +15,19 @@ mod solver;
 
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use glam::{Quat, Vec3};
 
-use crate::backend::{BodyDesc, BodyKind, PhysicsBackend, Shape};
-use bvh::{Aabb, Bvh, Four};
+use crate::backend::{BodyDesc, BodyKind, PhysicsBackend, Pushed, Shape};
+use crate::query::{Poses, Snapshot, State};
+use bvh::Four;
+pub(crate) use bvh::{Aabb, Bvh};
 use collide::{BoxPair, Manifold, Placed};
 use contacts::Contacts;
-use shape::Collider;
+pub(crate) use shape::Collider;
 
 const NONE: u32 = u32::MAX;
 /// Marks a kinematic body with a target in the awake list, until the target is taken.
@@ -357,12 +360,21 @@ struct Native {
     index: Vec<u32>,
     serial: u32,
     rest: Resting,
-    awake_tree: Bvh,
+    /// Shared with queries once handed out, so each is built in buffers no query holds.
+    awake_tree: Arc<Bvh>,
+    awake_spare: Arc<Bvh>,
+    /// The awake list and kinematic targets that `prepare` made for the next step.
+    /// Note: a change to the bodies clears it, so the step prepares again.
+    prepared: Option<(Vec<u32>, Vec<(usize, Vec3, Quat)>, f32)>,
+    poses: Poses,
+    /// Each body index's key, for queries. Empty after a body comes or goes, until the next snapshot.
+    keys: Arc<Vec<u32>>,
     warm: WarmCache,
     islands: Vec<Option<Island>>,
     free_islands: Vec<u32>,
     /// Space a removed or fixed body changed, where sleepers must wake.
     disturbed: Vec<Aabb>,
+    /// The keys of the bodies the last step moved, kinematic ones too, until a snapshot takes them.
     moved: Vec<u32>,
     /// The step before last's contacts, kept for their buffers.
     contacts: Contacts,
@@ -407,7 +419,8 @@ const SMALL: u8 = 2;
 /// A body that woke keeps its leaves until the next full build, and `query` skips them.
 #[derive(Default)]
 struct Resting {
-    trees: [Bvh; 2],
+    trees: [Arc<Bvh>; 2],
+    spares: [Arc<Bvh>; 2],
     /// Bodies put in the small tree, some of which may have woken since.
     recent: Vec<u32>,
     /// Bodies in the big tree, and how many of them woke since.
@@ -452,11 +465,22 @@ fn prefetch<T>(v: &T) {
     }
 }
 
+/// Builds `tree` in buffers no query holds, its own or `spare`'s, or new ones when both are held.
+fn rebuild(tree: &mut Arc<Bvh>, spare: &mut Arc<Bvh>, fill: impl FnOnce(&mut Vec<(Aabb, u32)>)) {
+    if Arc::get_mut(tree).is_none() {
+        std::mem::swap(tree, spare);
+    }
+    if Arc::get_mut(tree).is_none() {
+        *tree = Arc::default();
+    }
+    Arc::get_mut(tree).unwrap().build(fill);
+}
+
 fn leaf(body: usize, sub: usize) -> u32 {
     (body as u32) << 2 | sub as u32
 }
 
-fn unleaf(id: u32) -> (usize, usize) {
+pub(crate) fn unleaf(id: u32) -> (usize, usize) {
     ((id >> 2) as usize, (id & 3) as usize)
 }
 
@@ -526,7 +550,7 @@ impl Native {
             self.build_rest();
         } else if rest.grown {
             let (bodies, recent) = (&self.bodies, &rest.recent);
-            rest.trees[1].build(|items| {
+            rebuild(&mut rest.trees[1], &mut rest.spares[1], |items| {
                 par::collect_into(items, recent.len(), par::BODIES, |r| {
                     let at = recent[r].iter().map(|&i| i as usize);
                     at.flat_map(|i| resting_leaves(&bodies[i], i)).collect()
@@ -553,8 +577,8 @@ impl Native {
         });
         let rest = &mut self.rest;
         rest.big = self.bodies.iter().filter(|b| b.resting_in == BIG).count();
-        rest.trees[0].build(|v| *v = items);
-        rest.trees[1].build(Vec::clear);
+        rebuild(&mut rest.trees[0], &mut rest.spares[0], |v| *v = items);
+        rebuild(&mut rest.trees[1], &mut rest.spares[1], Vec::clear);
         rest.recent.clear();
         (rest.stale, rest.full, rest.grown) = (0, false, false);
     }
@@ -588,9 +612,16 @@ impl Native {
         self.islands.len() as u32 - 1
     }
 
-    fn find_contacts(&mut self, awake: &[u32], dt: f32) -> (Contacts, Vec<usize>) {
+    /// Builds the next step's awake list and trees on the poses as they are now, which queries share.
+    /// Note: a step of another length still uses the margins made for `dt`.
+    fn prepare(&mut self, dt: f32) {
+        self.laps.start();
+        self.wake_disturbed();
+        self.laps.lap("wake");
+        let (awake, targets) = self.awake_list(dt);
+        self.laps.lap("awake list");
         let bodies = &self.bodies;
-        self.awake_tree.build(|items| {
+        rebuild(&mut self.awake_tree, &mut self.awake_spare, |items| {
             par::collect_into(items, awake.len(), par::BODIES, |r| {
                 let mut out = Vec::new();
                 for &i in &awake[r] {
@@ -609,6 +640,12 @@ impl Native {
         self.laps.lap("awake tree");
         self.update_rest();
         self.laps.lap("resting trees");
+        let awake = self.tree_order(&awake);
+        self.laps.lap("tree order");
+        self.prepared = Some((awake, targets, dt));
+    }
+
+    fn find_contacts(&mut self, dt: f32) -> (Contacts, Vec<usize>) {
         let mut contacts = std::mem::take(&mut self.contacts);
         let this = &*self;
         let leaves = this.awake_tree.items();
@@ -1027,6 +1064,16 @@ impl PhysicsBackend for Native {
             target: None,
         };
         self.serial = self.serial.wrapping_add(1);
+        let (position, rotation) = (body.position, body.rotation);
+        self.poses.write(
+            key,
+            State {
+                position,
+                rotation,
+                ..State::default()
+            },
+        );
+        (self.prepared, self.keys) = (None, Arc::default());
         let i = self.bodies.len();
         self.bodies.push(body);
         if key as usize >= self.index.len() {
@@ -1055,6 +1102,7 @@ impl PhysicsBackend for Native {
         self.index[key as usize] = NONE;
         self.rest.full = true;
         self.order_dirty = true;
+        (self.prepared, self.keys) = (None, Arc::default());
     }
 
     fn set_kinematic_pose(&mut self, key: u32, position: Vec3, rotation: Quat) {
@@ -1062,19 +1110,51 @@ impl PhysicsBackend for Native {
         let b = &mut self.bodies[i];
         if b.kind == BodyKind::Kinematic {
             b.target = Some((position, rotation));
+            self.prepared = None;
+        }
+    }
+
+    /// Note: a push that wakes a body, or speeds it up more than gravity does in a step, outgrows the prepared trees.
+    fn push(&mut self, key: u32, pushed: Pushed) {
+        let Some(i) = self.index_of(key) else { return };
+        if self.bodies[i].kind != BodyKind::Dynamic {
+            return;
+        }
+        if self.bodies[i].asleep() {
+            self.wake(i);
+            self.prepared = None;
+        }
+        let b = &mut self.bodies[i];
+        let before = b.reach(1.0);
+        if let Some((v, s)) = pushed.velocity {
+            (b.velocity, b.spin) = (v, s);
+        }
+        b.velocity += pushed.impulse.0 * b.inv_mass;
+        let local = b.rotation.inverse() * pushed.impulse.1;
+        b.spin += b.rotation * (b.inv_inertia * local);
+        let slack = |dt: f32| crate::GRAVITY.length() * dt;
+        if self
+            .prepared
+            .as_ref()
+            .is_some_and(|p| b.reach(1.0) - before > slack(p.2))
+        {
+            self.prepared = None;
         }
     }
 
     fn step(&mut self, dt: f32) {
-        self.laps.start();
-        self.wake_disturbed();
-        self.laps.lap("wake");
-        let (awake, targets) = self.awake_list(dt);
-        self.laps.lap("awake list");
-        let (mut contacts, wake) = self.find_contacts(&awake, dt);
+        let (awake, targets, _) = match self.prepared.take() {
+            Some(p) => {
+                self.laps.start();
+                p
+            }
+            None => {
+                self.prepare(dt);
+                self.prepared.take().unwrap()
+            }
+        };
+        let (mut contacts, wake) = self.find_contacts(dt);
         self.laps.lap("sleepers hit");
-        let awake = self.tree_order(&awake);
-        self.laps.lap("tree order");
         let (bodies, g) = (&mut self.bodies, crate::GRAVITY);
         match &mut self.solver {
             Solver::Soft(s) => {
@@ -1088,12 +1168,23 @@ impl PhysicsBackend for Native {
             (self.bodies[i].position, self.bodies[i].rotation) = (p, q);
         }
         let bodies = &self.bodies;
+        let poses = self.poses.writer();
         par::collect_into(&mut self.moved, awake.len(), par::BODIES, |r| {
-            let dynamic = awake[r].iter().map(|&i| &bodies[i as usize]);
-            dynamic
-                .filter(|b| b.kind == BodyKind::Dynamic)
-                .map(|b| b.key)
-                .collect()
+            let each = awake[r].iter().map(|&i| &bodies[i as usize]);
+            let each = each.map(|b| {
+                let (position, rotation) = (b.position, b.rotation);
+                let (velocity, spin) = (b.velocity, b.spin);
+                let state = State {
+                    position,
+                    rotation,
+                    velocity,
+                    spin,
+                };
+                // SAFETY: the awake list holds each body once.
+                unsafe { poses.write(b.key, state) };
+                b.key
+            });
+            each.collect()
         });
         self.laps.lap("moved");
         let slept = self.sleep(&awake, &contacts, dt);
@@ -1114,11 +1205,32 @@ impl PhysicsBackend for Native {
         self.laps.lap("warm cache");
     }
 
+    fn prepare(&mut self, dt: f32) {
+        Native::prepare(self, dt);
+    }
+
+    fn snapshot(&mut self) -> Option<Snapshot> {
+        self.laps.start();
+        if self.keys.len() != self.bodies.len() {
+            let bodies = &self.bodies;
+            self.keys = Arc::new(par::fill(bodies.len(), par::BODIES, |i| bodies[i].key));
+        }
+        let rest = &self.rest.trees;
+        let snapshot = Snapshot {
+            poses: self.poses.hand_out(&mut self.moved),
+            trees: [self.awake_tree.clone(), rest[0].clone(), rest[1].clone()],
+            keys: self.keys.clone(),
+        };
+        self.laps.lap("snapshot");
+        Some(snapshot)
+    }
+
     fn moved(&self, out: &mut Vec<(u32, Vec3, Quat)>) {
         par::collect_into(out, self.moved.len(), par::BODIES, |r| {
             let found = self.moved[r]
                 .iter()
                 .filter_map(|&k| Some((k, self.index_of(k)?)));
+            let found = found.filter(|&(_, i)| self.bodies[i].kind == BodyKind::Dynamic);
             let pose = |(k, i): (u32, usize)| (k, self.bodies[i].position, self.bodies[i].rotation);
             found.map(pose).collect()
         });
@@ -1134,7 +1246,7 @@ impl PhysicsBackend for Native {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::backend::{Shape, ShapeDesc};
     use engine_core::util::parallel::{BackendKind, global};
@@ -1163,7 +1275,7 @@ mod tests {
     }
 
     /// Note: holds a lock, because the pool takes one outside thread at a time.
-    pub(super) fn lock() -> parking_lot::MutexGuard<'static, ()> {
+    pub(crate) fn lock() -> parking_lot::MutexGuard<'static, ()> {
         static ONE: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
         let lock = ONE.lock();
         let _ = global::init(BackendKind::MyPool, 4);
@@ -1190,6 +1302,29 @@ mod tests {
     fn run(w: &mut Native, steps: u32) {
         for _ in 0..steps {
             w.step(crate::STEP);
+        }
+    }
+
+    #[test]
+    fn a_push_past_gravity_s_slack_drops_the_prepared_step_and_a_smaller_one_keeps_it() {
+        let _l = lock();
+        for (name, mut w) in solvers() {
+            w.insert(1, &desc(BodyKind::Dynamic, Vec3::Y * 50.0, cube(0.5)));
+            let slack = crate::GRAVITY.length() * crate::STEP;
+            let by = |v: f32| Pushed {
+                impulse: (Vec3::X * v, Vec3::ZERO),
+                ..Pushed::default()
+            };
+            w.prepare(crate::STEP);
+            w.push(1, by(0.9 * slack));
+            assert!(
+                w.prepared.is_some(),
+                "{name}: a small push dropped the step"
+            );
+            w.push(1, by(1.5 * slack));
+            assert!(w.prepared.is_none(), "{name}: a big push kept the step");
+            let v = w.bodies[w.index_of(1).unwrap()].velocity.x;
+            assert!((v - 2.4 * slack).abs() < 1e-5, "{name}: velocity {v}");
         }
     }
 

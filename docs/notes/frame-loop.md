@@ -118,7 +118,9 @@ transform slot and its capacity follows the SoT's.
 A CPU-side per-world step (physics) is an `engine_core::System`, added with
 `World::add_system`. It runs after every component's `update`, on simulating
 worlds only. `World::system_mut` finds one again by type, which is how a
-component feeds a system it shares ([physics](physics.md)).
+component feeds a system it shares ([physics](physics.md)). Physics calls
+`World::physics_update` before each step, which runs every component's
+`physics_update`.
 
 ## The frame primary
 

@@ -20,6 +20,7 @@ impl Aabb
   pub fn grow(self, by: f32) -> Self
   pub fn union(self, o: Self) -> Self
   pub fn overlaps(&self, o: &Self) -> bool
+  pub fn enter(&self, origin: Vec3, inv: Vec3, max: f32) -> Option<f32>
 impl Four
   pub fn new(boxes: impl Iterator<Item = Aabb>) -> Self
   pub fn hits(&self, b: &Aabb) -> u32
@@ -27,6 +28,7 @@ impl Bvh
   pub fn build(&mut self, fill: impl FnOnce(&mut Vec<Item>))
   pub fn items(&self) -> &[Item]
   pub fn query(&self, aabb: &Aabb, mut f: impl FnMut(&Aabb, u32))
+  pub fn ray(&self, origin: Vec3, direction: Vec3, mut max: f32, mut f: impl FnMut(u32, f32) -> f32)
   pub fn query_after(&self, at: usize, aabb: &Aabb, mut f: impl FnMut(&Aabb, u32))
 ```
 
@@ -68,7 +70,7 @@ impl Mesh
   pub fn new(t: &TriMesh) -> Self
   pub fn aabb(&self, position: Vec3, rotation: Quat) -> Aabb
   pub fn extent(&self) -> f32
-  pub fn touch(&self, (position, rotation): (Vec3, Quat), other: &Placed, near: Aabb, speculative: f32, mut f: impl FnMut(u32, Manifold))
+  pub fn ray(&self, origin: Vec3, direction: Vec3, max: f32) -> Option<(f32, Vec3)>
 ```
 
 ### crates/engine-physics/src/native/mod.rs

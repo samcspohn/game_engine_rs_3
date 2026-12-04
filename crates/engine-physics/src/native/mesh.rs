@@ -15,7 +15,7 @@ use crate::backend::{Shape, TriMesh};
 
 type Triangle = [Vec3; 3];
 
-pub(super) struct Mesh {
+pub(crate) struct Mesh {
     /// In the body's frame.
     triangles: Vec<Triangle>,
     /// For each triangle edge, the far corner of the triangle across it, as `triangle * 3 + corner`.
@@ -24,6 +24,26 @@ pub(super) struct Mesh {
     tree: Bvh,
     bounds: Aabb,
     extent: f32,
+}
+
+/// Möller and Trumbore's test, from either side.
+fn ray_triangle(&[a, b, c]: &Triangle, origin: Vec3, d: Vec3) -> Option<(f32, Vec3)> {
+    let (e1, e2) = (b - a, c - a);
+    let p = d.cross(e2);
+    let det = e1.dot(p);
+    if det == 0.0 {
+        return None;
+    }
+    let s = origin - a;
+    let u = s.dot(p) / det;
+    let q = s.cross(e1);
+    let v = d.dot(q) / det;
+    let t = e2.dot(q) / det;
+    if u < 0.0 || v < 0.0 || u + v > 1.0 || t < 0.0 {
+        return None;
+    }
+    let n = e1.cross(e2).normalize();
+    Some((t, if n.dot(d) > 0.0 { -n } else { n }))
 }
 
 fn bounds(points: impl Iterator<Item = Vec3>) -> Aabb {
@@ -66,9 +86,24 @@ impl Mesh {
         self.extent
     }
 
+    /// How far along a ray in the body's frame it first meets a triangle, and that triangle's normal facing the ray.
+    pub fn ray(&self, origin: Vec3, direction: Vec3, max: f32) -> Option<(f32, Vec3)> {
+        let mut hit = None;
+        self.tree.ray(origin, direction, max, |i, max| {
+            match ray_triangle(&self.triangles[i as usize], origin, direction) {
+                Some(h) if h.0 <= max => {
+                    hit = Some(h);
+                    h.0
+                }
+                _ => max,
+            }
+        });
+        hit
+    }
+
     /// Calls `f` with each triangle `other` touches and their manifold, whose normal points away from the triangle.
     /// `near` is the box around `other`.
-    pub fn touch(
+    pub(super) fn touch(
         &self,
         (position, rotation): (Vec3, Quat),
         other: &Placed,

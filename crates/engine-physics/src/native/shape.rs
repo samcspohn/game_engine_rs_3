@@ -8,7 +8,7 @@ use super::bvh::Aabb;
 use super::mesh::Mesh;
 use crate::backend::{Shape, ShapeDesc};
 
-pub(super) struct Collider {
+pub(crate) struct Collider {
     pub shape: Shape,
     pub mesh: Option<Box<Mesh>>,
     pub friction: f32,

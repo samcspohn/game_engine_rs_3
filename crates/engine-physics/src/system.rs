@@ -7,16 +7,18 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use engine_core::asset::{self, MeshSlot};
-use engine_core::transform::TransformHierarchy;
+use engine_core::transform::{TransformHierarchy, WorldId};
 use engine_core::util::parallel::global;
 use engine_core::{Entity, MeshId, System, World, worlds};
 use glam::{Quat, Vec3};
 
-use crate::backend::{self, BodyDesc, BodyKind, PhysicsBackend, ShapeDesc};
+use crate::backend::{self, BodyDesc, BodyKind, PhysicsBackend, Pushed, ShapeDesc};
 use crate::components::{
     BoxCollider, CapsuleCollider, Collider, MeshCollider, RigidBody, SphereCollider, Triangles,
 };
 use crate::par;
+use crate::push;
+use crate::query::{self, Bodies, Snapshot};
 
 /// The step when neither the project's `physics_step` nor [`set_step_size`] sets one.
 pub const STEP: f32 = 1.0 / 24.0;
@@ -81,6 +83,7 @@ pub fn speed() -> f32 {
 
 pub struct Physics {
     name: &'static str,
+    world: WorldId,
     /// Locked by the running job for as long as it steps.
     job: Arc<Mutex<Job>>,
     running: Arc<AtomicBool>,
@@ -88,6 +91,8 @@ pub struct Physics {
     changes: Vec<Change>,
     /// Keys removed since the running job started, whose poses in its results belong to no body now.
     gone: BTreeSet<u32>,
+    /// Keys the running job removes after its step, so its results still hold their poses.
+    going: BTreeSet<u32>,
     kinematic: BTreeSet<u32>,
     /// Bodies built without their `MeshCollider`'s mesh, which is still loading.
     loading: Vec<(u32, MeshId)>,
@@ -116,6 +121,10 @@ struct Last {
 
 struct Job {
     backend: Box<dyn PhysicsBackend>,
+    /// Each body's shapes for queries.
+    bodies: Bodies,
+    /// What the job made for queries, not yet handed to them.
+    snapshot: Option<Option<Snapshot>>,
     poses: Vec<(u32, Vec3, Quat)>,
     /// Whether `poses` holds a step not written back yet.
     fresh: bool,
@@ -161,7 +170,7 @@ fn add_phases(into: &mut Vec<(&'static str, Duration)>, from: Vec<(&'static str,
 }
 
 impl Physics {
-    pub fn new(backend: backend::Backend) -> Self {
+    pub fn new(backend: backend::Backend, world: WorldId) -> Self {
         let trace = std::env::var_os("ENGINE_PHYSICS_TRACE").map(|_| Trace::default());
         let interpolate =
             std::env::var("ENGINE_PHYSICS_INTERPOLATE").map_or(true, |v| match v.as_str() {
@@ -171,6 +180,8 @@ impl Physics {
             });
         let job = Job {
             backend: (backend.make)(),
+            bodies: Bodies::default(),
+            snapshot: None,
             poses: Vec::new(),
             fresh: false,
             steps: 0,
@@ -180,10 +191,12 @@ impl Physics {
         };
         Self {
             name: backend.name,
+            world,
             job: Arc::new(Mutex::new(job)),
             running: Arc::new(AtomicBool::new(false)),
             changes: Vec::new(),
             gone: BTreeSet::new(),
+            going: BTreeSet::new(),
             kinematic: BTreeSet::new(),
             loading: Vec::new(),
             pending: 0.0,
@@ -207,8 +220,9 @@ impl Physics {
     /// Takes the finished job's poses as the newest, and finishes the bodies they no longer hold.
     fn take(&mut self, h: &TransformHierarchy, job: &mut Job) {
         std::mem::swap(&mut job.poses, &mut self.to);
-        let gone = &self.gone;
-        self.to.retain(|(k, _, _)| !gone.contains(k));
+        let (gone, going) = (&self.gone, &self.going);
+        self.to
+            .retain(|(k, _, _)| !gone.contains(k) && !going.contains(k));
         let (was, epoch) = (self.epoch, self.epoch + 1);
         let keys = self.to.iter().map(|&(k, _, _)| k as usize + 1);
         let len = keys.max().unwrap_or(0).max(self.last.len());
@@ -265,33 +279,59 @@ impl Physics {
     }
 
     /// Runs `steps` steps of `dt` in the background, after this frame's body changes.
-    fn spawn(&mut self, steps: u32, dt: f32) {
+    fn spawn(&mut self, steps: u32, dt: f32, pushes: Vec<(u32, Pushed)>) {
         let changes = std::mem::take(&mut self.changes);
         let (job, running) = (self.job.clone(), self.running.clone());
-        self.gone.clear();
+        self.going = std::mem::take(&mut self.gone);
         self.running.store(true, Ordering::Release);
         global::spawn_background(move || {
             let _finished = Finished(running);
             let mut job = job.lock().unwrap();
             let job = &mut *job;
             par::on_physics(|| {
-                for change in changes {
-                    match change {
-                        Change::Insert(key, body) => job.backend.insert(key, &body),
-                        Change::Remove(key) => job.backend.remove(key),
-                        Change::Kinematic(key, p, q) => job.backend.set_kinematic_pose(key, p, q),
-                    }
-                }
                 let start = Instant::now();
+                let mut inserted: Vec<u32> = changes
+                    .iter()
+                    .filter_map(|c| match c {
+                        Change::Insert(k, _) => Some(*k),
+                        _ => None,
+                    })
+                    .collect();
+                inserted.sort_unstable();
+                let new = |k: &u32| inserted.binary_search(k).is_ok();
+                // Note: a body this job inserts gets its pushes after its insert, and the body it replaces gets none.
+                let (later, now): (Vec<_>, Vec<_>) = pushes.into_iter().partition(|p| new(&p.0));
+                for (key, p) in now {
+                    job.backend.push(key, p);
+                }
                 for _ in 0..steps {
                     job.backend.step(dt);
                 }
-                (job.steps, job.dt, job.took) = (steps, dt, start.elapsed());
-                add_phases(&mut job.phases, job.backend.phases());
                 if steps > 0 {
                     job.backend.moved(&mut job.poses);
                     job.fresh = true;
                 }
+                // Note: changes come after the step, because the step used trees prepared before them.
+                for change in changes {
+                    match change {
+                        Change::Insert(key, body) => {
+                            job.backend.insert(key, &body);
+                            job.bodies.insert(key, &body);
+                        }
+                        Change::Remove(key) => {
+                            job.backend.remove(key);
+                            job.bodies.remove(key);
+                        }
+                        Change::Kinematic(key, p, q) => job.backend.set_kinematic_pose(key, p, q),
+                    }
+                }
+                for (key, p) in later {
+                    job.backend.push(key, p);
+                }
+                job.backend.prepare(step_size());
+                job.snapshot = Some(job.backend.snapshot());
+                add_phases(&mut job.phases, job.backend.phases());
+                (job.steps, job.dt, job.took) = (steps, dt, start.elapsed());
             });
         });
     }
@@ -314,7 +354,7 @@ pub(crate) fn sync(world: &mut World, e: Entity) {
         let Some(b) = body.as_ref().and(backend::selected()) else {
             return;
         };
-        world.add_system(Physics::new(b));
+        world.add_system(Physics::new(b, world.id()));
     }
     let physics = world.system_mut::<Physics>().unwrap();
     physics.kinematic.remove(&e.id);
@@ -333,6 +373,7 @@ pub(crate) fn sync(world: &mut World, e: Entity) {
         }
     }
     physics.forget(e.id);
+    query::forget(world.id(), e.id);
 }
 
 /// Also returns the mesh of a `MeshCollider` still loading, which the body is built without.
@@ -449,6 +490,13 @@ const WRITES: par::Work = par::Work {
     per_thread: 2048,
 };
 
+impl Drop for Physics {
+    fn drop(&mut self) {
+        query::clear(self.world);
+        push::take(self.world, 0.0, |_, _| false);
+    }
+}
+
 impl System for Physics {
     /// Blends between the two newest finished steps, and starts the next job once the last one is done.
     fn step(&mut self, world: &World, dt: f32) {
@@ -471,6 +519,15 @@ impl System for Physics {
         let idle = !self.running.load(Ordering::Acquire);
         let job = self.job.clone();
         let mut job = idle.then(|| job.lock().unwrap());
+        if let Some(j) = job.as_deref_mut()
+            && let Some(snapshot) = j.snapshot.take()
+        {
+            let stale = self.changes.iter().filter_map(|c| match c {
+                Change::Insert(k, _) | Change::Remove(k) => Some(*k),
+                Change::Kinematic(..) => None,
+            });
+            j.bodies.publish(self.world, snapshot, self.name, stale);
+        }
         let fresh = job.as_deref_mut().filter(|j| j.fresh);
         let taken = fresh.map(|j| {
             j.fresh = false;
@@ -494,6 +551,9 @@ impl System for Physics {
             return;
         }
         self.pending -= steps as f32 * step;
+        if steps > 0 {
+            world.physics_update(step);
+        }
         for &k in &self.kinematic {
             if let Some(t) = h.get_transform(k) {
                 let g = t.lock();
@@ -501,7 +561,13 @@ impl System for Physics {
                 self.changes.push(Change::Kinematic(k, pose.0, pose.1));
             }
         }
-        self.spawn(steps, step);
+        let pushes = match steps {
+            0 => Vec::new(),
+            _ => push::take(self.world, step, |k, g| {
+                h.generation(k) == Some(g) && h.is_active(k)
+            }),
+        };
+        self.spawn(steps, step, pushes);
     }
 }
 
@@ -537,7 +603,7 @@ mod tests {
 
     use engine_core::transform::_Transform;
     use engine_core::util::parallel::{BackendKind, global};
-    use engine_core::{WorldHandle, worlds};
+    use engine_core::{Component, Export, WorldHandle, worlds};
 
     use super::*;
 
@@ -583,8 +649,22 @@ mod tests {
         let e = Entity::new(id.load(Ordering::Relaxed));
         let y = w.entity(e).transform().lock().get_position().y;
         assert!((y - 1.0).abs() < 0.05, "resting at {y}");
+        let down = |w: &WorldHandle, from: f32| {
+            let hit = query::raycast(unsafe { w.get_mut() }, Vec3::Y * from, -Vec3::Y, 100.0);
+            hit.map(|h| (h.entity, h.point.y))
+        };
+        let (hit, top) = down(&w, 10.0).expect("the box is hit");
+        assert!(hit == e && (top - 2.0).abs() < 0.05, "hit {hit:?} at {top}");
+        let (hit, top) = down(&w, 1.0).expect("the ground is hit from inside the box");
+        assert!(hit != e && top.abs() < 1e-4, "hit {hit:?} at {top}");
 
         w.destroy(e);
+        unsafe { worlds::apply_pending(std::slice::from_ref(&w)) };
+        assert_ne!(
+            down(&w, 10.0).map(|h| h.0),
+            Some(e),
+            "a destroyed box is hit"
+        );
         frame(&w);
         let physics = unsafe { w.get_mut() }.system_mut::<Physics>().unwrap();
         assert_eq!(physics.job.lock().unwrap().backend.len(), 1);
@@ -619,5 +699,167 @@ mod tests {
         }
         let still = heights[10..].windows(2).filter(|h| h[1] >= h[0]).count();
         assert_eq!(still, 0, "frames without motion in {heights:?}");
+    }
+
+    /// Sets its body moving up at its `at`th step, and keeps the velocity the next step sees.
+    #[derive(Clone, Default, Export)]
+    struct Kick {
+        at: u32,
+        calls: u32,
+        seen: Option<(Vec3, Vec3)>,
+    }
+
+    impl Component for Kick {
+        const HAS_UPDATE: bool = false;
+        const HAS_PHYSICS_UPDATE: bool = true;
+        fn physics_update(&mut self, dt: f32, t: &engine_core::Transform, world: &World) {
+            assert_eq!(dt, step_size());
+            let e = Entity::new(t.get_idx());
+            self.calls += 1;
+            if self.calls == self.at {
+                push::set_velocity(world, e, Vec3::Y * 5.0, Vec3::ZERO);
+            } else if self.calls == self.at + 1 {
+                self.seen = query::velocity(world, e);
+            }
+        }
+    }
+
+    /// Spawns a box with `kick` at `y`, over a ground when `ground` is set, and runs `frames` frames.
+    /// Returns the highest the box got and its `Kick`.
+    fn kicked(y: f32, ground: bool, kick: Kick, frames: u32) -> (f32, Kick) {
+        let _ = global::init(BackendKind::MyPool, 4);
+        let w = engine_core::new_world();
+        let slab = _Transform {
+            position: Vec3::new(0.0, -1.0, 0.0),
+            scale: Vec3::new(10.0, 1.0, 10.0),
+            .._Transform::default()
+        };
+        if ground {
+            w.spawn(slab, |mut e| {
+                e.add_component(BoxCollider::default());
+            });
+        }
+        let id = Arc::new(AtomicU32::new(0));
+        let seen = id.clone();
+        let start = _Transform {
+            position: Vec3::Y * y,
+            .._Transform::default()
+        };
+        w.spawn(start, move |mut e| {
+            seen.store(e.id().id, Ordering::Relaxed);
+            e.add_component(RigidBody::default())
+                .add_component(BoxCollider::default())
+                .add_component(kick);
+        });
+        let mut top = f32::MIN;
+        for _ in 0..frames {
+            frame(&w);
+            let e = Entity::new(id.load(Ordering::Relaxed));
+            top = top.max(w.entity(e).transform().lock().get_position().y);
+        }
+        let e = Entity::new(id.load(Ordering::Relaxed));
+        let world = unsafe { w.get_mut() };
+        let kick = world.get_component::<Kick>(e).unwrap().lock().clone();
+        (top, kick)
+    }
+
+    #[test]
+    fn physics_update_runs_once_a_step_and_its_push_wakes_a_resting_box() {
+        let at = Kick {
+            at: 100,
+            ..Kick::default()
+        };
+        let (top, kick) = kicked(1.0, true, at, 140);
+        assert_eq!(kick.calls, 140, "one physics_update a step");
+        let (v, _) = kick.seen.expect("the kicked box has a velocity");
+        assert!(v.y > 3.5 && v.y < 5.0, "velocity after the kick {v}");
+        assert!(top > 1.5, "the kicked box only reached {top}");
+    }
+
+    #[test]
+    fn a_body_pushed_in_the_frame_it_spawns_gets_the_push() {
+        let (top, _) = kicked(
+            10.0,
+            false,
+            Kick {
+                at: 1,
+                ..Kick::default()
+            },
+            6,
+        );
+        assert!(top > 10.5, "the box only reached {top}");
+    }
+
+    #[test]
+    fn a_slot_reused_after_its_body_is_removed_keeps_its_own_pose() {
+        let _ = global::init(BackendKind::MyPool, 4);
+        let w = engine_core::new_world();
+        let id = Arc::new(AtomicU32::new(0));
+        let seen = id.clone();
+        let high = _Transform {
+            position: Vec3::Y * 100.0,
+            .._Transform::default()
+        };
+        w.spawn(high, move |mut e| {
+            seen.store(e.id().id, Ordering::Relaxed);
+            e.add_component(RigidBody::default())
+                .add_component(BoxCollider::default());
+        });
+        for _ in 0..5 {
+            frame(&w);
+        }
+        let old = Entity::new(id.load(Ordering::Relaxed));
+        w.destroy(old);
+        let again = Arc::new(AtomicU32::new(u32::MAX));
+        let seen = again.clone();
+        let far = _Transform {
+            position: Vec3::X * 50.0,
+            .._Transform::default()
+        };
+        w.spawn(far, move |e| seen.store(e.id().id, Ordering::Relaxed));
+        let mut at = Vec::new();
+        for _ in 0..4 {
+            frame(&w);
+            let e = Entity::new(again.load(Ordering::Relaxed));
+            at.push(w.entity(e).transform().lock().get_position());
+        }
+        assert_eq!(old.id, again.load(Ordering::Relaxed), "the slot is reused");
+        assert!(at.iter().all(|p| *p == Vec3::X * 50.0), "{at:?}");
+    }
+
+    #[test]
+    fn a_push_for_a_destroyed_entity_misses_the_body_that_reuses_its_slot() {
+        let _ = global::init(BackendKind::MyPool, 4);
+        let w = engine_core::new_world();
+        let id = Arc::new(AtomicU32::new(0));
+        let seen = id.clone();
+        let body = |mut e: engine_core::EntityMut| {
+            e.add_component(RigidBody::default())
+                .add_component(BoxCollider::default());
+        };
+        let high = || _Transform {
+            position: Vec3::Y * 100.0,
+            .._Transform::default()
+        };
+        w.spawn(high(), move |e| {
+            seen.store(e.id().id, Ordering::Relaxed);
+            body(e);
+        });
+        frame(&w);
+        let old = Entity::new(id.load(Ordering::Relaxed));
+        push::add_impulse(unsafe { w.get_mut() }, old, Vec3::Y * 1000.0);
+        w.destroy(old);
+        let seen = id.clone();
+        w.spawn(high(), move |e| {
+            seen.store(e.id().id, Ordering::Relaxed);
+            body(e);
+        });
+        for _ in 0..4 {
+            frame(&w);
+        }
+        let new = Entity::new(id.load(Ordering::Relaxed));
+        assert_eq!(new, old, "the slot is reused");
+        let y = w.entity(new).transform().lock().get_position().y;
+        assert!(y < 100.0, "the new body took the old one's push, at {y}");
     }
 }

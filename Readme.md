@@ -212,6 +212,10 @@ components, stepped by a per-world `Physics` system through a batch-shaped
 engine's own backend with an augmented vertex block descent solver,
 `native`, the same backend with a Box2D-style solver, or rapier. The step is
 1/24 s unless `project.json`'s `physics_step` or `set_step_size` sets it.
+`physics::raycast` finds the nearest body a ray hits in the last finished
+step, walking `native`'s own broadphase trees. Rapier has no queries.
+`Component::physics_update` runs once before each step, and `add_force`,
+`add_impulse` and `set_velocity` act in that step.
 `--example bench` times every registered one on the same scene. See
 [physics](docs/notes/physics.md).
 

@@ -16,7 +16,8 @@ another solver) are built today.
 - **`Physics`**, a `System` on each simulating world that has a body. It owns
   one `Box<dyn PhysicsBackend>` and steps it in a background task, started
   after every component's `update`
-  ([frame-loop](frame-loop.md#adding-a-step)).
+  ([frame-loop](frame-loop.md#adding-a-step)). Before each step it runs
+  every component's `physics_update` ([pushes](#pushes-and-physics_update)).
 - **The backend list** in `backend.rs`. Built-in engines come first, then any
   a crate adds with `physics::register(name, make)`. The first, `avbd`, is the
   default, ahead of `native` and rapier. `ENGINE_PHYSICS=<name>` picks
@@ -121,6 +122,89 @@ in from the old one. A body removed while a job runs has its pose in that
 job's results dropped. The job shares the pool with the frame, so the
 workers each `avbd` team gets depend on what the frame is using at the
 time.
+
+## Queries
+
+`physics::raycast(world, origin, direction, max)` returns the nearest body
+the ray hits, with the point, the normal and the distance. It reads a
+snapshot the job hands out when it finishes, so a query never waits for a
+step and any number of `update`s can cast at once. Only `native` and `avbd`
+make snapshots. On rapier a cast finds nothing and warns once.
+
+- **What a ray sees.** The newest finished step, which is ahead of the
+  blended poses on screen, the same as Unity's queries. A body spawned since
+  that step isn't in it yet. A body changed or removed since is left out
+  until a snapshot made after the change, so a hit never names an entity
+  that took over a destroyed body's slot. A ray passes through a shape it
+  starts inside, so a body can cast from its own center.
+- **The trees are the broadphase.** At the end of each job, after the step,
+  the job builds the awake tree and the two resting trees for its *next*
+  step. Queries walk those same trees, so a snapshot builds no tree of its
+  own. The next job steps on them before it builds new ones. Each tree is
+  behind an `Arc` with a spare, so a tree a query still holds is never
+  rebuilt in place.
+- **Changes lag one step.** Because the next step's trees are built before
+  the frame's inserts, removals and kinematic moves reach the job, the job
+  applies them after its step. A change clears the prepared trees, so that
+  step prepares again and stays correct. A body spawned this frame starts
+  moving one step later than it did before queries. A removed body still moves
+  in the step of the job that removes it, so its pose is dropped from that
+  job's results too. Otherwise a new entity in its slot takes that pose.
+- **Two pose buffers, by key.** Keys are stable, so the buffers never
+  reorder. Queries read the front one. The job writes each awake body's pose
+  into the back one in the same pass that lists the moved bodies. When it
+  hands out a snapshot, any pose written for the last snapshot but not this
+  one is copied in from the front, then the buffers swap. A body that falls
+  asleep is written twice and then never again, so sleeping bodies cost
+  nothing. Each body's shapes live in a table beside the job and change only
+  when the body does.
+- **What it costs.** At 1M boxes in 1,024 piles, the hand-out is 0.2 to
+  0.3 ms. The pose writes add about 1.5 ms to `moved` while everything falls
+  and nothing once it settles. Whole steps showed no difference beyond noise.
+  Two runs of the same build differ by up to 8% while falling, which is more
+  than turning off the pose writes or building the trees at the start of the
+  step changed.
+- **What was tried first.** A separate query scene with its own two trees
+  cost 6 to 9 ms with one tree and 2 to 3 ms with two, once settled. Pose
+  buffers with a copy of every changed pose cost 2 to 4 ms while falling.
+  Cloning every body's shapes into each scene cost 20 to 30 ms, most of it
+  dropping the old clones on one thread.
+
+## Pushes and `physics_update`
+
+`Component::physics_update(dt, &Transform, &World)` runs once before each
+step, with the step as `dt`, for each type with `HAS_PHYSICS_UPDATE`. It
+runs on the frame that starts the job, after the last job's results and
+snapshot are taken. So queries in it read the state the step starts from,
+the same as Unity's `FixedUpdate`. Running it on the job instead would have
+it race the frame's spawns, removals and `update`s for the same components.
+
+- **Pushes.** `add_force`, `add_torque`, `add_impulse` and `set_velocity`
+  go into a list kept by each thread for each world, so parallel callers
+  never wait on one another. A thread's list is behind a lock only the step
+  that drains it contends. The step sorts every thread's pushes by body,
+  keeping each thread's order, and merges them into one `Pushed` per body.
+  A force becomes an impulse of force times the step. A `set_velocity`
+  replaces what came before it.
+- **Forces add up until the step.** One added every frame from `update`
+  is counted every frame, so it grows with the frame rate, as in Unity.
+  Multiply by the frame's `dt` and use `add_impulse` for a push spread over
+  frames.
+- **They act in the next step.** Unlike body changes, which lag a step, the
+  job applies pushes before it steps. A push that wakes a body, or speeds
+  one up by more than gravity does in a step, outgrows the trees prepared
+  for that step, so `native` prepares the step again. A smaller one is
+  inside the slack gravity already needs. A body the job inserts gets its
+  pushes after its insert, so a body spawned and pushed in one frame keeps
+  its push, and a body it replaces gets none.
+- **Stale entities.** A push keeps the slot generation it was made with,
+  like `World::destroy`, and the step drops it once the slot holds someone
+  else. A push for a dead slot is dropped when it's made, and one for a
+  body removed in an earlier step is ignored by the backend.
+- **Reading.** `physics::velocity(world, entity)` returns the velocity and
+  spin in the last snapshot, with the same rules as `raycast`. Snapshot
+  entries hold them beside the pose, which cost nothing measurable at 1M
+  bodies.
 
 ## Rolling resistance
 
