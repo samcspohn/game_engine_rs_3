@@ -24,6 +24,9 @@ impl NumaTopology
   pub fn restrict_affinity_to(cpus: &[usize]) -> io::Result<()>
   pub fn restrict_affinity_to(_cpus: &[usize]) -> io::Result<()>
   pub fn cores_first(cpus: &mut [usize])
+  pub fn cores_without(cpus: &[usize], avoid: &[usize]) -> Vec<usize>
+  pub fn realtime_cpus() -> Vec<usize>
+  pub fn realtime_cpus() -> Vec<usize>
   pub fn cores(cpus: &[usize]) -> usize
   pub fn current_affinity() -> io::Result<Vec<usize>>
   pub fn current_affinity() -> io::Result<Vec<usize>>

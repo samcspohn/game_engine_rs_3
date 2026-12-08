@@ -161,7 +161,8 @@ fn ms(d: Duration) -> f64 {
 fn main() {
     let args = Args::parse();
     // Note: pinned like the engine's pool, so the numbers match the game.
-    let mut cpus = numa::current_affinity().expect("read the cpu affinity");
+    let cpus = numa::current_affinity().expect("read the cpu affinity");
+    let mut cpus = numa::cores_without(&cpus, &numa::realtime_cpus());
     // Note: counts the calling thread and defaults to one per core, as `ENGINE_NUM_THREADS` does in the engine.
     let threads = match std::env::var("ENGINE_NUM_THREADS") {
         Ok(n) => n

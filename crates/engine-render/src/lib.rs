@@ -276,6 +276,13 @@ fn init_pinned_thread_pool() {
     let core_ids = numa::current_affinity()
         .unwrap_or_else(|e| panic!("reading the CPUs this process may use failed: {e}"));
     assert!(!core_ids.is_empty(), "this process may use no CPU");
+    let realtime = numa::realtime_cpus();
+    let core_ids = numa::cores_without(&core_ids, &realtime);
+    if !realtime.is_empty() {
+        println!(
+            "[pool] leaving out the cores of cpus {realtime:?}, where other processes' real-time threads last ran"
+        );
+    }
     let available: std::collections::HashSet<usize> = core_ids.iter().copied().collect();
 
     let raw = NumaTopology::detect().unwrap_or_else(|_| NumaTopology::single_node(core_ids));

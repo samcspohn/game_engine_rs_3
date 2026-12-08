@@ -891,6 +891,7 @@ mod tests {
     /// frame boundary, and its builder runs there.
     #[test]
     fn a_queued_spawn_lands_at_the_boundary() {
+        init_pool_once();
         let _g = test_lock();
         let w = worlds::new_world();
         let seen = std::sync::Arc::new(AtomicUsize::new(0));

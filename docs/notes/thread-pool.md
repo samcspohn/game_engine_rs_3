@@ -106,11 +106,72 @@ tree, which it wakes only once it runs. At 1M shapes looking away, about 3.5%
 of `sim_update`s ran 2 to 4 times their usual 150 to 250 µs for this reason.
 In 5 s that worker was preempted 23,000 times and waited 1.2 s to run, while
 the rest waited under 20 ms. The straggler moves from run to run with kwin.
-Stealing doesn't help there, because 253 tasks over 127 participants is a
-share under the 256 grain, so each claims its share whole.
+
+**Filling behind the tree.** A parent in the wake tree seeds its children's
+cursors as it wakes them, so a parent that kwin preempts before it gets there
+hid its whole subtree's work from thieves. Now, after about 16 µs at the
+barrier (`FILL_SPINS`), the dispatcher fills every member the tree hasn't,
+from the last one back. Each worker's mailbox keeps the latest job id that
+filled it, set with `fetch_max`, so one filler wins each member. A dispatch
+takes its id after it claims its workers, so the ids a worker sees only grow,
+and a late parent can't refill a worker that already finished and was
+claimed by a later job. A cursor's tag can't do this, because that later job
+overwrites it. Taking the id before the claim let a later job's fill hide an
+earlier one, which then never woke its worker and hung.
+
+The caller still runs slice 0. With an outside caller that only filled,
+`avbd` stepped 25% slower at 80,000 boxes. A body that panics is caught where
+it runs and raised again on the caller after the barrier. Before, only the
+caller's own slice could panic safely, and a worker's panic hung the barrier.
+
+A worker that kwin preempts once it has claimed its share still holds it,
+because 253 tasks over 127 participants is a share under the 256 grain, so
+each claims its share whole. Nice doesn't help, because any real-time thread
+preempts any normal thread. Workers could only outrank kwin as real-time
+threads themselves, which needs privileges a user doesn't have. Pinning each
+worker to both threads of its core didn't help either. In 25 s runs no worker
+ever moved to its idle sibling, because kwin's bursts are shorter than the 1
+ms balancing tick.
+
+Starting the engine with `taskset` set to leave out the cores of kwin's six
+real-time threads confirmed it. A user can't move kwin itself, because it
+runs with extra capabilities. In 25 s runs at 1M shapes looking away:
+
+| | Slow `sim_update`s | `sim_update` avg / max |
+|---|---|---|
+| Every core | 2,110, 2,450 | 195 / 776, 197 / 862 µs |
+| kwin's 6 cores left out | 129, 66 | 171 / 515, 171 / 369 µs |
+
+Frame rate was the same, about 2,220 FPS.
+
+Filling, in 25 s runs with every core in use:
+
+| | 1M shapes, looking away | Fountain, 100k/s | `avbd`, 80k boxes |
+|---|---|---|---|
+| Tree only (before) | 2,250 FPS, 98–133 slow sims | 809–828 FPS | 34.4, 35.5 ms |
+| Dispatcher fills behind the tree | 2,249 FPS, 76–140 slow sims | 832, 833 FPS | 32.5, 32.7 ms |
+| Dispatcher fills from the back at once, runs no slice | no change | 670 FPS | |
+
+Filling at once raced the tree. Both did their atomic marking on the same
+lines, and the dispatcher's 126 serial stores to other cores' lines reached
+many workers later than the tree would have. Filling every cursor before
+publishing cost 2 to 3 µs on every dispatch, and `native` physics, which
+dispatches often, stepped 3% slower. How many frames are slow depends mostly
+on where kwin sits. Earlier runs of the same scene had 2,000 to 3,400 slow
+frames with either build, and two runs of one build drawing 1M shapes had 9
+and 2,345. A fountain run sometimes holds near 500 FPS with either build,
+because one or two workers whose slices hold the most projectiles finish at
+2 ms while the rest are long done.
+
+**A grain of 1 for the sweep was 3 times slower.** It let a worker claim one
+task at a time, so a preempted owner's second task could be stolen. But then
+any owner a little behind lost its second task to a thief, whose cache then
+held that task's data, so the owner was slower again the next frame. The
+mapping of workers to ranges never settled, and `sim_update` went from 145
+to 444 µs on every frame. The 256 grain is what keeps a share with its owner.
 
 `ENGINE_POOL_TRACE=<us>` prints each dispatch from outside the pool that
-takes longer than that. It shows when the caller's own slice was done, the
+takes longer than that. It shows when the caller's own part was done, the
 three workers that started last and the three that finished last, and how
 many never started because the dispatcher took their slice back.
 
@@ -127,6 +188,18 @@ threads that was 301 ms a step against 272 ms
 engine spawns from main afterwards, like `sclk-monitor` and the poke
 socket, call `unpin_current_thread` so they don't share main's CPU. Only
 the mypool backend pins, so another backend needs `ENGINE_NO_PIN=1`.
+
+**Cores left to real-time threads.** At startup `numa::realtime_cpus` reads
+`/proc` for the CPUs other processes' real-time threads last ran on, such as
+kwin's and PipeWire's, and `cores_without` leaves those whole cores out of
+the pool. Such a thread wakes on its last CPU again, so with no worker on its
+core it never preempts one. Leaving out only its hardware thread is not
+enough. At 2,200 FPS kwin's main thread is busy with our own presents, and
+the worker on the other thread of its core then ran every sweep about 95 µs
+slower. Here it leaves out 11 of 128 cores. At 1M shapes looking away, three
+of four runs had 61 to 82 slow `sim_update`s against 2,284 and 2,446, with
+the floor 5 µs higher. The fourth held a 288 µs floor for the whole run with
+no real-time thread on a pool core, for a reason not yet found.
 
 **Linux and Windows.** `util::numa` reads the nodes, cores and allowed CPUs
 from `/sys` on Linux and from `GetSystemCpuSetInformation` on Windows, so

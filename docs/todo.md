@@ -33,8 +33,10 @@
 - physics: pair search takes 12 ms more on the 1M bench's `--terrain`, from
   walking the mesh's triangle tree once per body
 - physics: `avbd` ignores restitution, so nothing bounces
-- pool: a real-time thread such as kwin on a pool CPU preempts that worker,
-  and its share and its wake subtree finish late in about 3.5% of sweeps
+- pool: about 1 run in 4 with real-time cores left out holds a `sim_update`
+  floor near 290 µs instead of 150 for the whole run, cause unknown
+- pool: the fountain's sweep waits on the one or two workers whose slices
+  hold the most projectiles, because each claims its two tasks whole
 - numa: a frame's dispatch while physics holds participants isn't bound for
 - physics: the fountain scene has 6 bodies, so ray casts through a big tree
   are untimed

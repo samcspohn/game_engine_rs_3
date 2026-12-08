@@ -247,6 +247,63 @@ pub fn cores_first(cpus: &mut [usize]) {
     });
 }
 
+/// `cpus` without every core that holds a CPU in `avoid`, or all of `cpus` if that leaves none.
+/// Note: a worker sharing a core with a busy real-time thread slows every dispatch.
+pub fn cores_without(cpus: &[usize], avoid: &[usize]) -> Vec<usize> {
+    let shared = |&cpu: &usize| {
+        let core = siblings(cpu).unwrap_or_else(|| vec![cpu]);
+        core.iter().any(|c| avoid.contains(c))
+    };
+    let kept: Vec<usize> = cpus.iter().copied().filter(|c| !shared(c)).collect();
+    if kept.is_empty() { cpus.to_vec() } else { kept }
+}
+
+/// The CPUs that other processes' real-time threads last ran on.
+/// Note: such a thread wakes on that CPU again and preempts any normal thread there.
+#[cfg(target_os = "linux")]
+pub fn realtime_cpus() -> Vec<usize> {
+    let me = std::process::id().to_string();
+    let stat = |path: std::path::PathBuf| -> Option<Vec<String>> {
+        let s = fs::read_to_string(path).ok()?;
+        Some(
+            s[s.rfind(')')? + 2..]
+                .split(' ')
+                .map(str::to_owned)
+                .collect(),
+        )
+    };
+    let mut cpus = Vec::new();
+    for proc in fs::read_dir("/proc").into_iter().flatten().flatten() {
+        let name = proc.file_name().to_string_lossy().into_owned();
+        // Note: kernel threads are children of kthreadd, pid 2.
+        let user = stat(proc.path().join("stat")).is_some_and(|f| f[1] != "0" && f[1] != "2");
+        if name == me || !name.bytes().all(|b| b.is_ascii_digit()) || !user {
+            continue;
+        }
+        for task in fs::read_dir(proc.path().join("task"))
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
+            // Fields 39 and 41 of `stat` are the last CPU and the scheduling policy.
+            if let Some(f) = stat(task.path().join("stat"))
+                && matches!(f[38].as_str(), "1" | "2" | "6")
+                && let Ok(cpu) = f[36].parse()
+            {
+                cpus.push(cpu);
+            }
+        }
+    }
+    cpus.sort_unstable();
+    cpus.dedup();
+    cpus
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn realtime_cpus() -> Vec<usize> {
+    Vec::new()
+}
+
 /// How many cores `cpus` are on. Each CPU counts as its own core where `/sys` doesn't say.
 pub fn cores(cpus: &[usize]) -> usize {
     let core = |&cpu: &usize| {
@@ -444,6 +501,19 @@ mod tests {
         assert_eq!(t.num_nodes(), 1);
         assert_eq!(t.node_of_cpu(2), Some(0));
         assert_eq!(t.node_of_cpu(99), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cores_without_drops_the_whole_core_and_never_every_cpu() {
+        let cpus = current_affinity().unwrap();
+        let core = siblings(cpus[0]).unwrap_or_else(|| vec![cpus[0]]);
+        let kept = cores_without(&cpus, &core[..1]);
+        assert!(
+            kept.iter().all(|c| !core.contains(c)),
+            "{core:?} in {kept:?}"
+        );
+        assert_eq!(cores_without(&cpus, &cpus), cpus);
     }
 
     #[cfg(target_os = "linux")]
