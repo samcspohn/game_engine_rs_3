@@ -40,4 +40,11 @@ pub struct BitmapTaskLayout
 impl BitmapTaskLayout
 pub const fn entities_per_task(self) -> usize
 pub fn bitmap_task_layout(n_words: usize) -> BitmapTaskLayout
+pub fn threshold() -> Option<u64>
+pub fn now() -> u64
+pub struct Stamp
+impl Stamp
+  pub fn took(&self, jid: u64)
+  pub fn left(&self)
+  pub fn report(shared: &Shared, jid: u64, size: usize, members: &[u32], start: u64, own: u64)
 ```

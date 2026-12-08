@@ -1,10 +1,14 @@
 //! test-game's scripts: the components this project defines, as against the
 //! ones the engine ships.
 
+mod fountain;
+
+pub use fountain::{Fountain, Projectile};
+
 use engine::{
+    Component, Export, Res, World,
     glam::{Quat, Vec3},
     transform::Transform,
-    Component, Export, Res, World,
 };
 
 /// How a spin goes, shared by every `Rotator` that names it: a resource, so
@@ -68,4 +72,4 @@ fn spun(spin: Res<Spin>, by: f32) -> Quat {
     spin.with(|s| Quat::from_axis_angle(s.axis.normalize_or_zero(), s.speed * by))
 }
 
-engine::declare_scripts!(Rotator; resources: Spin);
+engine::declare_scripts!(Rotator, Fountain, Projectile; resources: Spin);

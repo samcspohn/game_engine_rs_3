@@ -33,6 +33,11 @@
 - physics: pair search takes 12 ms more on the 1M bench's `--terrain`, from
   walking the mesh's triangle tree once per body
 - physics: `avbd` ignores restitution, so nothing bounces
+- pool: a real-time thread such as kwin on a pool CPU preempts that worker,
+  and its share and its wake subtree finish late in about 3.5% of sweeps
+- numa: a frame's dispatch while physics holds participants isn't bound for
+- physics: the fountain scene has 6 bodies, so ray casts through a big tree
+  are untimed
 - physics: run the experiments in the physics-million-awake note
 - physics: `islands` finds islands after the narrowphase, so contacts aren't
   made per island yet, and its prepare takes 31–43 ms at 1M

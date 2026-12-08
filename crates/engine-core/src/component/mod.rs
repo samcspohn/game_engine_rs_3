@@ -25,7 +25,11 @@ use parking_lot::Mutex;
 use crate::{
     reflect::Export,
     transform::{Transform, TransformHierarchy, compute::PerfCounter},
-    util::{parallel, parallel::BitmapTaskLayout},
+    util::{
+        parallel,
+        parallel::BitmapTaskLayout,
+        placement::{self, Placed},
+    },
 };
 
 mod refs;
@@ -104,6 +108,8 @@ pub struct ComponentStorage<T> {
     /// bound: no active bit can exist below it.
     start: AtomicUsize,
     has_update: bool,
+    /// Where `data` and `active` were last bound.
+    placed: [Placed; 2],
 }
 
 impl<T> ComponentStorage<T>
@@ -119,6 +125,7 @@ where
             extent: AtomicUsize::new(0),
             start: AtomicUsize::new(usize::MAX),
             has_update,
+            placed: Default::default(),
         }
     }
 
@@ -322,6 +329,19 @@ where
 
     /// Drive the `update` callback on every active component.  No-op if the
     /// storage was created with `has_update = false`.
+    /// Binds each part of the storage to the node that sweeps it.
+    fn place(&mut self, words_per_task: usize) {
+        let start = *self.start.get_mut();
+        if !(self.has_update || T::HAS_PHYSICS_UPDATE) || start == usize::MAX {
+            return;
+        }
+        let words = start >> 5..self.extent.get_mut().div_ceil(32);
+        let runs = parallel::global::sweep_nodes(words, words_per_task);
+        let name = std::any::type_name::<T>();
+        self.placed[0].place(name, &self.data, &runs);
+        self.placed[1].place(name, &self.active, &placement::words(&runs));
+    }
+
     pub fn _update(&self, dt: f32, world: &World, bitmap_tasks: BitmapTaskLayout) {
         if self.has_update {
             self.par_iter(
@@ -415,6 +435,12 @@ impl<T: Component + Clone + Send + Sync + 'static> ComponentStorageTrait for Com
     fn physics_update(&self, dt: f32, world: &World, bitmap_tasks: BitmapTaskLayout) {
         ComponentStorage::physics_update(self, dt, world, bitmap_tasks);
     }
+    fn place(&mut self, words_per_task: usize) {
+        ComponentStorage::place(self, words_per_task);
+    }
+    fn name(&self) -> &'static str {
+        std::any::type_name::<T>()
+    }
     fn clone_from_other(
         &mut self,
         other: &dyn ComponentStorageTrait,
@@ -457,6 +483,8 @@ trait ComponentStorageTrait {
         perf: &mut Option<HashMap<String, PerfCounter>>,
     );
     fn physics_update(&self, dt: f32, world: &World, bitmap_tasks: BitmapTaskLayout);
+    fn place(&mut self, words_per_task: usize);
+    fn name(&self) -> &'static str;
     /// Clone component `src_idx` from `other` into slot `dst_idx` of `self`,
     /// then call `init` on the clone.
     fn clone_from_other(
@@ -642,6 +670,27 @@ impl ComponentRegistry {
         for storage in &self.storages {
             storage.physics_update(dt, world, bitmap_tasks);
         }
+    }
+
+    /// `update_all`, timing each storage into `times`.
+    pub fn update_timed(
+        &self,
+        dt: f32,
+        world: &World,
+        bitmap_tasks: BitmapTaskLayout,
+        times: &mut Vec<(&'static str, std::time::Duration)>,
+    ) {
+        for storage in &self.storages {
+            let start = std::time::Instant::now();
+            storage.update(dt, world, bitmap_tasks, &mut None);
+            times.push((storage.name(), start.elapsed()));
+        }
+    }
+
+    pub fn place_all(&mut self, words_per_task: usize) {
+        self.storages
+            .iter_mut()
+            .for_each(|s| s.place(words_per_task));
     }
 }
 

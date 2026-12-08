@@ -93,6 +93,7 @@ pub type WorldId = u16;
 pub const DEFAULT_WORLD: WorldId = 0;
 pub struct TransformHierarchy
 impl TransformHierarchy
+  pub fn place(&mut self, words_per_task: usize)
   pub fn new(world: WorldId) -> Self
   pub fn len(&self) -> usize
   pub fn active_len(&self) -> usize

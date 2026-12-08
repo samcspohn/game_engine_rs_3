@@ -169,6 +169,10 @@ stages the range it just swept. Capping it at 16 workers took `--shapes
   so pass 1 draws nothing while staging and scatter stay identical.
 - `ENGINE_SCATTER_TRACE=1`: every frame's raw upload-block time, per slot.
 - `ENGINE_UI_TRACE=1`: the UI's dirty-word count on any frame that uploads.
+- `ENGINE_SIM_TRACE=1`: each world's sweep, storage by storage and its
+  systems, on a frame that takes twice its usual time.
+- `ENGINE_POOL_TRACE=<us>`: each dispatch over that, worker by worker. See
+  [thread-pool](thread-pool.md#late-workers).
 
 - [transform-gpu](transform-gpu.md)
 - [ADR-0001 custom swapchain](../ADR-0001-custom-swapchain.md)

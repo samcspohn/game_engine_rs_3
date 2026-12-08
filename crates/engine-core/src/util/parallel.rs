@@ -382,6 +382,38 @@ pub mod global {
         teams
     }
 
+    /// Each participant's NUMA node, or none when the pool isn't pinned.
+    fn nodes() -> Option<&'static [u32]> {
+        static NODES: OnceLock<Option<Vec<u32>>> = OnceLock::new();
+        let nodes = NODES.get_or_init(|| {
+            let cpus = PINNED.get()?;
+            let topology = crate::util::numa::NumaTopology::detect().ok()?;
+            let node = |p: usize| topology.node_of_cpu(cpus[p % cpus.len()]);
+            (0..num_threads()).map(node).collect()
+        });
+        nodes.as_deref()
+    }
+
+    /// The node that sweeps each part of `words`, as runs of entity indices.
+    /// It follows `parallel_for`'s split of `words_per_task` tasks over every participant.
+    /// Note: a dispatch while physics holds some participants splits differently.
+    pub fn sweep_nodes(words: Range<usize>, words_per_task: usize) -> Vec<(Range<usize>, u32)> {
+        let Some(nodes) = nodes().filter(|_| !words.is_empty()) else {
+            return Vec::new();
+        };
+        let tasks = words.len().div_ceil(words_per_task.max(1));
+        let n = tasks.min(nodes.len());
+        let word = |v: usize| (words.start + v * tasks / n * words_per_task).min(words.end) * 32;
+        let mut runs: Vec<(Range<usize>, u32)> = Vec::new();
+        for (v, &node) in nodes[..n].iter().enumerate() {
+            match runs.last_mut() {
+                Some((r, at)) if *at == node => r.end = word(v + 1),
+                _ => runs.push((word(v)..word(v + 1), node)),
+            }
+        }
+        runs
+    }
+
     /// Initialise with backend-specific options (see [`Pool::with_options`]).
     pub fn init_with_options(kind: BackendKind, num_threads: usize, work_stealing: bool) -> bool {
         POOL.set(Pool::with_options(kind, num_threads, work_stealing))

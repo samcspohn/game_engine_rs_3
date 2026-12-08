@@ -30,6 +30,8 @@ impl ComponentRegistry
   pub fn inspect(&self, idx: u32, mut f: impl FnMut(&mut dyn Export))
   pub fn update_all(&self, dt: f32, world: &World, bitmap_tasks: BitmapTaskLayout, perf: &mut Option<HashMap<String, PerfCounter>>)
   pub fn physics_update_all(&self, dt: f32, world: &World, bitmap_tasks: BitmapTaskLayout)
+  pub fn update_timed(&self, dt: f32, world: &World, bitmap_tasks: BitmapTaskLayout, times: &mut Vec<(&'static str, std::time::Duration)>)
+  pub fn place_all(&mut self, words_per_task: usize)
 impl Default for ComponentRegistry
 pub struct Entity
   pub id: u32
@@ -107,4 +109,6 @@ impl EntityMut<'_>
   pub fn remove_component<T>(&mut self) -> &mut Self where T: Component + Clone + Send + Sync + 'static,
   pub fn get_component<T>(&self, f: impl FnOnce(&mut T)) -> bool where T: Component + Send + Sync + 'static,
   pub fn spawn_child(&self, t: _Transform, build: impl FnOnce(EntityMut) + Send + 'static)
+  pub fn on() -> bool
+  pub fn frame(world: WorldId, took: Duration, parts: &[(&'static str, Duration)])
 ```

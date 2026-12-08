@@ -11,6 +11,7 @@ mod native;
 mod par;
 mod push;
 mod query;
+mod read_mostly;
 #[cfg(feature = "rapier")]
 mod rapier;
 mod system;

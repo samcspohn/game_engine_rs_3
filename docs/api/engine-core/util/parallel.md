@@ -31,6 +31,7 @@ impl Pool
 pub struct Team
   pub node: Option<u32>, pub threads: Range<usize>
 pub fn node_teams(among: Range<usize>) -> Vec<Team>
+pub fn sweep_nodes(words: Range<usize>, words_per_task: usize) -> Vec<(Range<usize>, u32)>
 pub fn init_with_options(kind: BackendKind, num_threads: usize, work_stealing: bool) -> bool
 pub fn pool() -> &'static Pool
 pub fn is_initialized() -> bool

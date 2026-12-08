@@ -1,0 +1,38 @@
+version = 4
+
+["/ground"]
+pos = [0.0, -1.0, 0.0]
+scale = [60.0, 1.0, 60.0]
+MeshRenderer = { mesh_id = "assets/cube/cube.obj" }
+BoxCollider = {}
+
+["/fountain"]
+Fountain = {}
+
+["/wall"]
+pos = [0.0, 4.0, -24.0]
+scale = [20.0, 4.0, 1.0]
+MeshRenderer = { mesh_id = "assets/cube/cube.obj" }
+BoxCollider = {}
+
+["/pillar_a"]
+pos = [12.0, 3.0, 8.0]
+scale = [1.5, 3.0, 1.5]
+MeshRenderer = { mesh_id = "assets/cube/cube.obj" }
+BoxCollider = {}
+
+["/pillar_b"]
+pos = [-14.0, 3.0, 6.0]
+scale = [1.5, 3.0, 1.5]
+MeshRenderer = { mesh_id = "assets/cube/cube.obj" }
+BoxCollider = {}
+
+["/ball"]
+pos = [-6.0, 2.5, -10.0]
+scale = [2.5, 2.5, 2.5]
+MeshRenderer = { mesh_id = "assets/sphere/sphere.obj" }
+SphereCollider = {}
+
+["/camera"]
+CameraComponent = {}
+OrbitController = { target = [0.0, 14.0, 0.0], distance = 75.0, yaw = 0.9, pitch = 0.2 }

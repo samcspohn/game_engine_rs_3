@@ -5,14 +5,13 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use engine_core::transform::WorldId;
-use engine_core::{Entity, World};
-use glam::{Quat, Vec3};
-use parking_lot::RwLock;
-
 use crate::backend::{BodyDesc, Shape};
 use crate::native::{Bvh, Collider, unleaf};
 use crate::par;
+use crate::read_mostly::ReadMostly;
+use engine_core::transform::WorldId;
+use engine_core::{Entity, World};
+use glam::{Quat, Vec3};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Hit {
@@ -44,7 +43,7 @@ pub(crate) struct State {
 }
 
 /// What queries read of each world, by world id.
-static WORLDS: RwLock<Vec<Published>> = RwLock::new(Vec::new());
+static WORLDS: ReadMostly<Vec<Published>> = ReadMostly::new(Vec::new());
 
 /// The nearest body a ray from `origin` hits within `max`, in `world`'s last finished step.
 /// Note: a ray passes through a shape it starts inside, and a body changed since that step.
@@ -78,7 +77,7 @@ pub fn body(world: &World, entity: Entity) -> Option<BodyState> {
     let worlds = WORLDS.read();
     let p = worlds.get(world.id() as usize)?;
     let k = entity.id as usize;
-    let shapes = p.shapes.get(k)?.as_ref()?;
+    let shapes = p.shapes(k)?;
     let s = p.snapshot.as_ref()?.poses.get(k)?;
     Some(BodyState {
         position: s.position,
@@ -91,7 +90,7 @@ pub fn body(world: &World, entity: Entity) -> Option<BodyState> {
 
 /// Leaves a changed or removed body out of queries until a snapshot made after the change.
 pub(crate) fn forget(world: WorldId, key: u32) {
-    if let Some(p) = WORLDS.write().get_mut(world as usize) {
+    if let Some(p) = WORLDS.read().get(world as usize) {
         p.forget(key);
     }
 }
@@ -109,15 +108,23 @@ struct Published {
     snapshot: Option<Snapshot>,
     /// The backend's name when it makes no snapshot.
     without: Option<&'static str>,
-    /// By key. A body left out has none, so one changed since the snapshot is never met where it was.
+    /// By key.
     shapes: Vec<Shapes>,
+    /// By key, set for a body changed since the snapshot, so it is never met where it was.
+    /// Note: a flag rather than clearing `shapes`, so forgetting needs only a read lock.
+    stale: Vec<AtomicBool>,
 }
 
 impl Published {
-    fn forget(&mut self, key: u32) {
-        if let Some(s) = self.shapes.get_mut(key as usize) {
-            *s = None;
+    fn forget(&self, key: u32) {
+        if let Some(s) = self.stale.get(key as usize) {
+            s.store(true, Ordering::Relaxed);
         }
+    }
+
+    fn shapes(&self, key: usize) -> Option<&Arc<[Collider]>> {
+        let stale = self.stale.get(key)?.load(Ordering::Relaxed);
+        self.shapes[key].as_ref().filter(|_| !stale)
     }
 
     fn raycast(&self, origin: Vec3, direction: Vec3, mut max: f32) -> Option<Hit> {
@@ -128,8 +135,7 @@ impl Published {
             tree.ray(origin, direction, max, |leaf, max| {
                 let (i, s) = unleaf(leaf);
                 let key = snap.keys[i] as usize;
-                let Some(Some(c)) = self.shapes.get(key).map(|sh| sh.as_ref().map(|c| &c[s]))
-                else {
+                let Some(c) = self.shapes(key).map(|c| &c[s]) else {
                     return max;
                 };
                 let State {
@@ -190,10 +196,12 @@ impl Bodies {
         p.without = snapshot.is_none().then_some(name);
         p.snapshot = snapshot;
         for (k, s) in self.swaps.drain(..) {
-            if p.shapes.len() <= k as usize {
-                p.shapes.resize(k as usize + 1, None);
+            let k = k as usize;
+            if p.shapes.len() <= k {
+                p.shapes.resize(k + 1, None);
+                p.stale.resize_with(k + 1, AtomicBool::default);
             }
-            p.shapes[k as usize] = s;
+            (p.shapes[k], p.stale[k]) = (s, AtomicBool::new(false));
         }
         stale.for_each(|k| p.forget(k));
     }

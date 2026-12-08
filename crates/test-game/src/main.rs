@@ -84,6 +84,10 @@ struct Args {
     /// Drops the physics bodies onto generated hills instead of a flat ground.
     #[arg(long, default_value_t = false)]
     terrain: bool,
+
+    /// Loads the fountain scene and launches this many ray-casting cubes a second.
+    #[arg(long)]
+    fountain: Option<f32>,
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -310,6 +314,19 @@ fn load_startup(root: &WorldHandle) {
         eprintln!("no startup_scene in {}", engine::project::PROJECT);
         return;
     };
+    load_scene(path, root);
+}
+
+fn load_fountain(rate: f32, root: &WorldHandle) {
+    load_scene(std::path::Path::new("scenes/fountain.scene"), root);
+    // SAFETY: the window has not started, so nothing is reading this world.
+    let world = unsafe { root.get_mut() };
+    for (_, f) in world.get_all_components::<test_game_scripts::Fountain>() {
+        f.lock().rate = rate;
+    }
+}
+
+fn load_scene(path: &std::path::Path, root: &WorldHandle) {
     // SAFETY: the window has not started, so nothing is reading this world.
     let world = unsafe { root.get_mut() };
     match engine::scene_file::load_from(path, world, engine::transform::ROOT) {
@@ -372,6 +389,7 @@ fn main() {
         _ if let Some(n) = args.physics => {
             build_physics_scene(n, args.piles, args.physics_shape, args.terrain, &root)
         }
+        _ if let Some(rate) = args.fountain => load_fountain(rate, &root),
         1 => load_startup(&root),
         n => {
             build_grid_scene(n, args.static_scene, &root);

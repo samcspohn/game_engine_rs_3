@@ -8,7 +8,8 @@ use std::{
 use glam::{Quat, Vec3};
 use parking_lot::{Mutex, RwLock};
 
-use crate::util::Avail;
+use crate::util::placement::{self, Placed};
+use crate::util::{Avail, parallel};
 
 pub mod compute;
 mod name;
@@ -484,9 +485,27 @@ pub struct TransformHierarchy {
     /// Per-thread accumulation of re-parented indices — see [`ParentStream`].
     parent_stream: ParentStream,
     names: RwLock<name::Names>,
+    /// Where each array the sweep and the staging read was last bound.
+    placed: [Placed; 9],
 }
 
 impl TransformHierarchy {
+    /// Binds each part of the arrays the TRS staging reads to the node that sweeps and stages it.
+    pub fn place(&mut self, words_per_task: usize) {
+        let runs = parallel::global::sweep_nodes(0..self.len().div_ceil(32), words_per_task);
+        let words = placement::words(&runs);
+        let [p, r, s, m, x, dp, dr, ds, dt] = &mut self.placed;
+        p.place("positions", &self.positions, &runs);
+        r.place("rotations", &self.rotations, &runs);
+        s.place("scales", &self.scales, &runs);
+        m.place("metadata", &self.metadata, &runs);
+        x.place("mutexes", &self.mutexes, &runs);
+        dp.place("dirty positions", &self.dirty.position, &words);
+        dr.place("dirty rotations", &self.dirty.rotation, &words);
+        ds.place("dirty scales", &self.dirty.scale, &words);
+        dt.place("dirty parents", &self.dirty.parent, &words);
+    }
+
     pub fn new(world: WorldId) -> Self {
         let mut h = Self {
             mutexes: Vec::new(),
@@ -503,6 +522,7 @@ impl TransformHierarchy {
             avail: Avail::new(),
             parent_stream: ParentStream::new(),
             names: RwLock::default(),
+            placed: Default::default(),
         };
         // Slot 0 is [`ROOT`], so it exists before any caller can ask for a
         // parent and every later `create_transform` can default to it.

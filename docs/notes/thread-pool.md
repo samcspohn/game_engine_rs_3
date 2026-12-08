@@ -97,6 +97,23 @@ Two first tries cost the 1M-shape scene about 10% of its frame rate.
   runs, even when nothing was ever taken back. Counting spins instead costs
   nothing.
 
+**A real-time thread on a pool CPU.** kwin_wayland's main thread is
+`SCHED_RR`. A real-time thread wakes on the CPU it last ran on and preempts
+whatever normal thread is there, so it never moves to an idle sibling. On
+whichever pool CPU it sits, it preempts that worker at every compositor wake.
+That worker finishes its share late, and so does its subtree of the wake
+tree, which it wakes only once it runs. At 1M shapes looking away, about 3.5%
+of `sim_update`s ran 2 to 4 times their usual 150 to 250 µs for this reason.
+In 5 s that worker was preempted 23,000 times and waited 1.2 s to run, while
+the rest waited under 20 ms. The straggler moves from run to run with kwin.
+Stealing doesn't help there, because 253 tasks over 127 participants is a
+share under the 256 grain, so each claims its share whole.
+
+`ENGINE_POOL_TRACE=<us>` prints each dispatch from outside the pool that
+takes longer than that. It shows when the caller's own slice was done, the
+three workers that started last and the three that finished last, and how
+many never started because the dispatcher took their slice back.
+
 ## Pinning
 
 `ThreadPool::pinned` pins worker `i` to `cpus[i + 1]`, and
@@ -169,6 +186,9 @@ its own memory, so the balancer had nothing to fix. It still cost 80–95 ms
 about once a run, when it unmapped the 1M-key buffer of the island sort
 just before the sort wrote it. `MempolicyGuard` puts the thread back on
 `MPOL_LOCAL` when it drops, not on the default.
+
+Per-entity arrays are bound to the node that sweeps them instead, see
+[numa-placement](numa-placement.md).
 
 Pinning also sped up the scenes where nothing stalled. The 1M-shape scene
 went from about 2,245 to 2,277 FPS, and 10,000 physics boxes from about

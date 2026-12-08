@@ -14,6 +14,7 @@
 use std::cell::SyncUnsafeCell;
 use std::collections::HashMap;
 use std::sync::Weak;
+use std::time::Instant;
 
 use parking_lot::Mutex;
 
@@ -21,7 +22,7 @@ use crate::reflect::Export;
 use crate::transform::{
     _Transform, Lookup, ROOT, Transform, TransformHierarchy, WorldId, compute::PerfCounter,
 };
-use crate::util::parallel;
+use crate::util::{parallel, placement};
 use crate::worlds::WorldHandle;
 
 use super::{Component, ComponentRegistry, Entity};
@@ -151,8 +152,8 @@ impl World {
     /// Hand `entity` to `build` at the next frame boundary, so a caller
     /// holding `&World` can do what only `&mut World` allows.
     ///
-    /// Dropped if `entity` is destroyed before the boundary — the two queue
-    /// on the same list, and a delete already queued wins.
+    /// Dropped if `entity` is destroyed at the same boundary, because destroys
+    /// run before everything else queued.
     pub fn edit(&self, entity: Entity, build: impl FnOnce(EntityMut) + Send + 'static) {
         let g = self.generation(entity);
         self.pending
@@ -201,18 +202,21 @@ impl World {
     pub(crate) fn apply_pending(&mut self) -> bool {
         let queued = std::mem::take(&mut *self.pending.lock());
         let any = !queued.is_empty();
+        // Note: destroys go first, so this boundary's spawns reuse their slots.
+        for op in &queued {
+            if let &Pending::Destroy(e, g) = op
+                && self.is_current(e, g)
+            {
+                self.remove_entity(e);
+            }
+        }
         for op in queued {
             let (id, build) = match op {
                 Pending::Spawn(t, build) => (self.new_entity(t), build),
                 Pending::Duplicate(src, e, build) => (self.copy_subtree(&src, e.id, ROOT), build),
                 Pending::Edit(e, g, build) if self.is_current(e, g) => (e, build),
                 Pending::Edit(..) => continue,
-                Pending::Destroy(e, g) => {
-                    if self.is_current(e, g) {
-                        self.remove_entity(e);
-                    }
-                    continue;
-                }
+                Pending::Destroy(..) => continue,
                 Pending::Then(f) => {
                     f(self);
                     continue;
@@ -368,14 +372,40 @@ impl World {
 
     /// `&self`: the registry sweeps through it and components mutate through
     /// their own `Mutex<T>`, so a frame never needs `&mut`.
+    /// Binds the arrays the sweep reads to the nodes that sweep them. See `util::placement`.
+    pub(crate) fn place(&mut self) {
+        let scope = placement::scope();
+        let words_per_task =
+            parallel::bitmap_task_layout(self.hierarchy.len().div_ceil(32)).words_per_task;
+        if scope >= placement::Scope::Components {
+            self.registry.place_all(words_per_task);
+        }
+        if scope == placement::Scope::All {
+            self.hierarchy.place(words_per_task);
+        }
+    }
+
     pub(crate) fn sweep(&self, dt: f32) {
         let bitmap_tasks = parallel::bitmap_task_layout(self.hierarchy.len().div_ceil(32));
-        self.registry
-            .update_all(dt, self, bitmap_tasks, &mut self.perf.lock());
+        let trace = sim_trace::on();
+        let (start, mut times) = (Instant::now(), Vec::new());
+        match trace {
+            true => self
+                .registry
+                .update_timed(dt, self, bitmap_tasks, &mut times),
+            false => self
+                .registry
+                .update_all(dt, self, bitmap_tasks, &mut self.perf.lock()),
+        }
         // The list is taken out while running to avoid a deadlock on add.
         let mut systems = std::mem::take(&mut *self.systems.lock());
+        let systems_start = Instant::now();
         for system in &mut systems {
             system.step(self, dt);
+        }
+        if trace {
+            times.push(("systems", systems_start.elapsed()));
+            sim_trace::frame(self.id(), start.elapsed(), &times);
         }
         let mut slot = self.systems.lock();
         systems.append(&mut slot);
@@ -591,5 +621,55 @@ mod tests {
         w.sweep(0.0);
         w.sweep(0.0);
         assert_eq!(*log.lock().unwrap(), ["first", "added", "added"]);
+    }
+}
+
+/// `ENGINE_SIM_TRACE=1` prints each world's sweep, storage by storage, when it takes twice its usual time.
+mod sim_trace {
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+    use std::sync::LazyLock;
+    use std::time::{Duration, Instant};
+
+    use crate::transform::WorldId;
+
+    pub fn on() -> bool {
+        static ON: LazyLock<bool> =
+            LazyLock::new(|| std::env::var_os("ENGINE_SIM_TRACE").is_some());
+        *ON
+    }
+
+    thread_local! {
+        static TYPICAL: RefCell<HashMap<WorldId, f64>> = RefCell::new(HashMap::new());
+    }
+    static STARTED: LazyLock<Instant> = LazyLock::new(Instant::now);
+
+    pub fn frame(world: WorldId, took: Duration, parts: &[(&'static str, Duration)]) {
+        let us = took.as_secs_f64() * 1e6;
+        let typical = TYPICAL.with_borrow_mut(|t| {
+            let typical = t.entry(world).or_insert(us);
+            let was = *typical;
+            *typical += (us - *typical) * 0.02;
+            was
+        });
+        if us < 2.0 * typical || us < 100.0 {
+            return;
+        }
+        let parts: Vec<String> = parts
+            .iter()
+            .filter(|(_, d)| d.as_secs_f64() * 1e6 >= 1.0)
+            .map(|(name, d)| {
+                format!(
+                    "{} {:.0}",
+                    name.rsplit("::").next().unwrap(),
+                    d.as_secs_f64() * 1e6
+                )
+            })
+            .collect();
+        eprintln!(
+            "sim slow: t={:.3}s world {world} {us:.0} us (typical {typical:.0}): {}",
+            STARTED.elapsed().as_secs_f64(),
+            parts.join(", ")
+        );
     }
 }

@@ -116,6 +116,9 @@ pub unsafe fn apply_pending(worlds: &[WorldHandle]) {
             .iter()
             .fold(false, |any, w| w.get_mut().apply_pending() || any)
         {}
+        for w in worlds.iter().filter(|w| w.simulating()) {
+            w.get_mut().place();
+        }
     }
 }
 

@@ -166,6 +166,23 @@ make snapshots. On rapier a cast finds nothing and warns once.
   Two runs of the same build differ by up to 8% while falling, which is more
   than turning off the pose writes or building the trees at the start of the
   step changed.
+- **A lock each thread reads alone.** What queries read sits behind
+  `ReadMostly` (`read_mostly.rs`), where each thread counts its reads on a
+  cache line of its own. Under `parking_lot`'s `RwLock` every cast wrote the
+  one reader count, and a cast took 3.2 µs at 128 threads, 1.6 µs at 32 and
+  270 ns at 8, against 6 bodies. With `ReadMostly` it takes 75 ns at any
+  thread count. A write waits for every thread's count to drain, so only a
+  snapshot's hand-out and `clear` write. Forgetting a changed body sets a
+  per-key stale flag under a read, because spawning 1M bodies forgets 1M
+  times.
+- **Timing casts.** `cargo run -r -p test-game -- --fountain 2000` loads
+  `scenes/fountain.scene` and launches 2,000 cubes a second. Each casts from
+  where it is to where it will be next frame, and bounces off what it meets
+  (`crates/test-game/scripts/src/fountain.rs`). Once a second it prints how
+  many are alive, the rays and hits, the ns per ray, and the ns per spawn. A
+  spawn is timed where it is queued and where its components are added at the
+  frame boundary, so making the entity itself is left out. At `--fountain
+  100000`, 600k projectiles cast 450M rays/s at 720 fps.
 - **What was tried first.** A separate query scene with its own two trees
   cost 6 to 9 ms with one tree and 2 to 3 ms with two, once settled. Pose
   buffers with a copy of every changed pose cost 2 to 4 ms while falling.

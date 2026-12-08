@@ -371,6 +371,9 @@ struct Shared {
     /// first, wrapping). Sweeps visit each peer's cursor rows in this
     /// order.
     steal_order: Box<[Box<[usize]>]>,
+    /// `ENGINE_POOL_TRACE`'s threshold in ns, and when each worker took and left its last job.
+    trace: Option<u64>,
+    stamps: Box<[trace::Stamp]>,
 }
 
 // SAFETY: everything cross-thread in `Shared` is either atomic,
@@ -755,8 +758,11 @@ fn worker_main(participant: usize, shared: Arc<Shared>) {
             // We are pre-counted in the job's `joiners`, so the slot and
             // body are guaranteed alive until our decrement below.
             let slot = &shared.slots[slot_idx as usize];
+            let stamp = shared.trace.map(|_| &shared.stamps[participant - 1]);
+            stamp.inspect(|s| s.took(jid));
             wake_children(&shared, slot_idx as usize, jid, pos as usize + 1);
             unsafe { run_job(&shared, slot, jid, participant * MAX_DEPTH) };
+            stamp.inspect(|s| s.left());
             // Release: side effects of every body invocation on this
             // worker happen-before the caller's Acquire barrier load.
             slot.joiners.fetch_sub(1, Ordering::Release);
@@ -891,6 +897,8 @@ impl ThreadPool {
             bg_cap: (n_workers / 2).max(1),
             reserved_from: AtomicUsize::new(usize::MAX),
             steal_order,
+            trace: trace::threshold(),
+            stamps: (0..n_workers).map(|_| trace::Stamp::default()).collect(),
         });
         let mut handles = Vec::with_capacity(n_workers);
         for i in 0..n_workers {
@@ -1042,6 +1050,7 @@ impl ThreadPool {
         // member list. The availability heuristic: claim only workers
         // that are actually idle. Fewer items than threads ⇒ fewer
         // claims; busy (background / mid-job) workers are never claimed.
+        let traced = shared.trace.filter(|_| external).map(|_| trace::now());
         let jid = shared.job_counter.fetch_add(1, Ordering::Relaxed) + 1;
         let (slot_idx, slot) = alloc_slot(shared);
         // SAFETY: slot is LOCKED and all joiners of its previous job
@@ -1089,6 +1098,7 @@ impl ThreadPool {
 
         // Participate: drain own slice, then steal within the job.
         unsafe { run_job(shared, slot, jid, own_cursor) };
+        let own_done = traced.map(|_| trace::now());
 
         // Barrier: every claimed worker and every scavenging thief has
         // left the job once `joiners == 0`; at that point all seeded
@@ -1106,6 +1116,11 @@ impl ThreadPool {
             } else {
                 thread::yield_now();
             }
+        }
+
+        if let (Some(start), Some(own_done)) = (traced, own_done) {
+            let members = unsafe { &(&*slot.members.get())[..claimed] };
+            trace::report(shared, jid, size, members, start, own_done);
         }
 
         // Free the slot and restore identity. `body` (and anything it
@@ -1691,7 +1706,9 @@ mod tests {
             let me = CTX.get().unwrap().participant;
             seen[me].fetch_add(r.len() as u8, Ordering::Relaxed);
         });
-        let ran: Vec<usize> = (0..8).filter(|&p| seen[p].load(Ordering::Relaxed) > 0).collect();
+        let ran: Vec<usize> = (0..8)
+            .filter(|&p| seen[p].load(Ordering::Relaxed) > 0)
+            .collect();
         assert!(ran.iter().all(|p| [0, 5, 6].contains(p)), "{ran:?} ran");
         assert!(ran.len() > 1, "only the caller ran");
     }
@@ -2011,6 +2028,80 @@ mod tests {
         assert!(
             peak.load(Ordering::Acquire) <= 4,
             "peak concurrency exceeded cap"
+        );
+    }
+}
+
+/// `ENGINE_POOL_TRACE=<us>` prints each dispatch from outside the pool that takes longer, worker by worker.
+mod trace {
+    use std::sync::LazyLock;
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    use std::time::Instant;
+
+    use super::Shared;
+
+    pub fn threshold() -> Option<u64> {
+        let us = std::env::var("ENGINE_POOL_TRACE").ok()?;
+        let us: u64 = us
+            .parse()
+            .expect("ENGINE_POOL_TRACE is a time in microseconds");
+        Some(us * 1000)
+    }
+
+    pub fn now() -> u64 {
+        static EPOCH: LazyLock<Instant> = LazyLock::new(Instant::now);
+        EPOCH.elapsed().as_nanos() as u64
+    }
+
+    #[derive(Default)]
+    #[repr(align(128))]
+    pub struct Stamp {
+        jid: AtomicU64,
+        took: AtomicU64,
+        left: AtomicU64,
+    }
+
+    impl Stamp {
+        pub fn took(&self, jid: u64) {
+            self.jid.store(jid, Relaxed);
+            self.took.store(now(), Relaxed);
+        }
+
+        pub fn left(&self) {
+            self.left.store(now(), Relaxed);
+        }
+    }
+
+    /// Note: a worker that never took its job had it taken back by the dispatcher.
+    pub fn report(shared: &Shared, jid: u64, size: usize, members: &[u32], start: u64, own: u64) {
+        let end = now();
+        if end - start < shared.trace.unwrap_or(u64::MAX) {
+            return;
+        }
+        let us = |t: u64| t.saturating_sub(start) as f64 / 1e3;
+        let mut ran: Vec<(u32, f64, f64)> = Vec::new();
+        for &w in members {
+            let s = &shared.stamps[w as usize - 1];
+            if s.jid.load(Relaxed) == jid {
+                ran.push((w, us(s.took.load(Relaxed)), us(s.left.load(Relaxed))));
+            }
+        }
+        let top = |ran: &mut Vec<(u32, f64, f64)>, key: fn(&(u32, f64, f64)) -> f64| {
+            ran.sort_by(|a, b| key(b).total_cmp(&key(a)));
+            let top = ran
+                .iter()
+                .take(3)
+                .map(|r| format!("p{} {:.0}-{:.0}", r.0, r.1, r.2));
+            top.collect::<Vec<_>>().join(" ")
+        };
+        let starts = top(&mut ran, |r| r.1);
+        let ends = top(&mut ran, |r| r.2);
+        eprintln!(
+            "pool slow: {size} items, {} workers, {:.0} us. caller's slice done at {:.0}. latest starts {starts}. latest ends {ends}. {} never started",
+            members.len(),
+            us(end),
+            us(own),
+            members.len() - ran.len(),
         );
     }
 }

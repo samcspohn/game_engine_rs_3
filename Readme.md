@@ -95,7 +95,8 @@ is *a registry nobody sweeps* rather than a per-entity bit tested every frame.
 - **Structural changes queue to the frame boundary** (§3). `spawn` /
   `duplicate` / `destroy` run in `worlds::apply_pending` between frames,
   because growing a hierarchy reallocates the SoA a running sweep is reading.
-  That is what keeps the sweep lock-free on `&World`.
+  That is what keeps the sweep lock-free on `&World`. Destroys run first, so
+  the same boundary's spawns reuse their slots.
 - **A registry knows what each entity has.** Every slot keeps a bitmask of
   the storages it has a component in, so removing or inspecting an entity
   visits its own components and not every type registered.
@@ -215,6 +216,7 @@ the same backend with a Box2D-style solver, `islands` and `islands-async`,
 unless `project.json`'s `physics_step` or `set_step_size` sets it.
 `physics::raycast` finds the nearest body a ray hits in the last finished
 step, walking `native`'s own broadphase trees. Rapier has no queries.
+test-game's `--fountain N` times them with N ray-casting cubes a second.
 `Component::physics_update` runs once before each step, and `add_force`,
 `add_impulse` and `set_velocity` act in that step. `--example bench` times
 every registered one on the same scene. See [physics](docs/notes/physics.md).
@@ -238,6 +240,7 @@ every registered one on the same scene. See [physics](docs/notes/physics.md).
 | Input, focus, capture | One hit walk resolves click / hover / drop / scroll / focus. Text arrives as an ordered `Keystroke` queue — `Text` for what the OS resolved, `Key(Key, Mods)` for what to do. `poke shot` copies the composited swapchain image inside the frame's own submit. | [`input.rs`](crates/engine-render/src/input.rs), [`capture.rs`](crates/engine-render/src/capture.rs) |
 | Debug input socket | `ENGINE_DEBUG_INPUT=1` opens a unix socket that injects input into the same `Input` fields winit writes and answers queries about the live UI. Window coordinates, so it cannot race the compositor. Movement is swept, not teleported. | [`debug_input.rs`](crates/engine-render/src/debug_input.rs), [`tools/poke`](tools/poke) |
 | Threading | A work-stealing fork-join pool with nested parallelism, background tasks and propagating panics. Each worker and main is pinned to one CPU, and `ENGINE_NUM_THREADS` sets the total participant count, one per core by default. Topology comes from `/sys` on Linux and CPU sets on Windows. | [thread-pool](docs/notes/thread-pool.md) |
+| NUMA placement | Component storages and the transform arrays the TRS staging reads are bound, run by run, to the node of the worker that sweeps them. `ENGINE_NUMA_BIND` picks what is bound and `ENGINE_NUMA_TRACE=1` logs each binding. | [numa-placement](docs/notes/numa-placement.md) |
 
 Every process-wide registry behind a `global()` locks a `parking_lot::Mutex`
 rather than a `std` one: `std::sync::Mutex` poisons, so a panic under a
@@ -403,7 +406,7 @@ Notes, by area:
 | Rendering | [gpu-driven-rendering](docs/notes/gpu-driven-rendering.md), [shaders](docs/notes/shaders.md), [render-camera](docs/notes/render-camera.md), [gizmo](docs/notes/gizmo.md) |
 | GPU data path | [transform-gpu](docs/notes/transform-gpu.md), [frame-loop](docs/notes/frame-loop.md), [staging-balancer](docs/notes/staging-balancer.md), [texture-update](docs/notes/texture-update.md) |
 | Physics | [physics](docs/notes/physics.md), [physics-million-awake](docs/notes/physics-million-awake.md) |
-| Core | [reflection](docs/notes/reflection.md), [scene-file](docs/notes/scene-file.md), [inherited-scenes](docs/notes/inherited-scenes.md), [resources](docs/notes/resources.md), [packaging](docs/notes/packaging.md), [thread-pool](docs/notes/thread-pool.md) |
+| Core | [reflection](docs/notes/reflection.md), [scene-file](docs/notes/scene-file.md), [inherited-scenes](docs/notes/inherited-scenes.md), [resources](docs/notes/resources.md), [packaging](docs/notes/packaging.md), [thread-pool](docs/notes/thread-pool.md), [numa-placement](docs/notes/numa-placement.md) |
 | Performance | [benchmarks](docs/notes/benchmarks.md), [scatter-overlap-bench](docs/notes/scatter-overlap-bench.md) |
 
 ## Status

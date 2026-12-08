@@ -10,6 +10,7 @@ pub mod numa;
 pub mod numa_mem;
 pub mod numa_pool;
 pub mod parallel;
+pub mod placement;
 // a segvec like structure that holds items with min chunk size or 32 corresponding to the active bits of the ComponentStorafe container
 pub mod seg_storage;
 pub mod thread_pool;
