@@ -15,9 +15,12 @@
 - a `GpuStep` can't draw yet: no per-camera scene-pass hook, which particles
   need
 
-- physics: a fixed body doesn't follow its transform when moved during play
-- physics: editing a collider during play doesn't rebuild its body
-- physics: a collider on a child entity isn't merged into its parent's body
+- physics: a collider on a child entity isn't merged into its parent's body,
+  and under a moving parent it is rebuilt as a fixed body every step
+- physics: writing a dynamic body's transform doesn't move its body, so a
+  script calls `physics::set_pose`
+- physics: a script that writes a component's fields must call
+  `World::changed::<T>`, or physics never sees the write
 - physics: `rapier-parallel` runs on a rayon pool of its own, not the engine's
 - physics: `native` colors contacts on one thread
 - physics: a `native` constraint always holds 4 points, so the solver is
@@ -32,7 +35,6 @@
   1,024-pile drop
 - physics: pair search takes 12 ms more on the 1M bench's `--terrain`, from
   walking the mesh's triangle tree once per body
-- physics: `avbd` ignores restitution, so nothing bounces
 - pool: about 1 run in 4 with real-time cores left out holds a `sim_update`
   floor near 290 µs instead of 150 for the whole run, cause unknown
 - pool: the fountain's sweep waits on the one or two workers whose slices

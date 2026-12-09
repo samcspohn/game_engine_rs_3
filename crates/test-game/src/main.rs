@@ -85,6 +85,10 @@ struct Args {
     #[arg(long, default_value_t = false)]
     terrain: bool,
 
+    /// Every physics body's and the ground's restitution, so the piles bounce as they land.
+    #[arg(long, default_value_t = 0.0)]
+    restitution: f32,
+
     /// Loads the fountain scene and launches this many ray-casting cubes a second.
     #[arg(long)]
     fountain: Option<f32>,
@@ -210,8 +214,15 @@ fn terrain(reach: f32) -> engine::MeshId {
 }
 
 /// The ground is walled in so balls cannot roll off it.
-fn build_physics_scene(n: u32, piles: u32, shape: PhysicsShape, hills: bool, root: &WorldHandle) {
-    use engine::physics::{BoxCollider, CapsuleCollider, MeshCollider, RigidBody, SphereCollider};
+fn build_physics_scene(args: &Args, n: u32, root: &WorldHandle) {
+    use engine::physics::{
+        BoxCollider, CapsuleCollider, MeshCollider, RigidBody, SphereCollider, Surface,
+    };
+    let (piles, shape, hills) = (args.piles, args.physics_shape, args.terrain);
+    let surface = Surface {
+        restitution: args.restitution,
+        ..Surface::default()
+    };
     let per = n.div_ceil(piles);
     let side = (per as f32).cbrt().ceil() as u32;
     let grid = (piles as f32).sqrt().ceil() as u32;
@@ -224,17 +235,23 @@ fn build_physics_scene(n: u32, piles: u32, shape: PhysicsShape, hills: bool, roo
             scale,
             .._Transform::default()
         };
-        root.spawn(t, |mut e| {
+        let surface = surface.clone();
+        root.spawn(t, move |mut e| {
             e.add_component(MeshRenderer::new(SHAPE_PATHS[0]))
-                .add_component(BoxCollider::default());
+                .add_component(BoxCollider {
+                    surface,
+                    ..BoxCollider::default()
+                });
         });
     };
     let rise = if hills { HILLS } else { 0.0 };
     if hills {
         let id = terrain(reach);
+        let mut ground = MeshCollider::new(id);
+        ground.surface = surface.clone();
         root.spawn(_Transform::default(), move |mut e| {
             e.add_component(MeshRenderer::from_id(id))
-                .add_component(MeshCollider::new(id));
+                .add_component(ground);
         });
     } else {
         slab(Vec3::new(0.0, -1.0, 0.0), Vec3::new(reach, 1.0, reach));
@@ -288,18 +305,28 @@ fn build_physics_scene(n: u32, piles: u32, shape: PhysicsShape, hills: bool, roo
             },
             _ => t,
         };
+        let surface = surface.clone();
         root.spawn(t, move |mut e| {
             e.add_component(RigidBody::default());
             match pick {
                 PhysicsShape::Ball => e
                     .add_component(MeshRenderer::new(SHAPE_PATHS[1]))
-                    .add_component(SphereCollider::default()),
+                    .add_component(SphereCollider {
+                        surface,
+                        ..SphereCollider::default()
+                    }),
                 PhysicsShape::Capsule => e
                     .add_component(MeshRenderer::new(CAPSULE_PATH))
-                    .add_component(CapsuleCollider::default()),
+                    .add_component(CapsuleCollider {
+                        surface,
+                        ..CapsuleCollider::default()
+                    }),
                 _ => e
                     .add_component(MeshRenderer::new(SHAPE_PATHS[0]))
-                    .add_component(BoxCollider::default()),
+                    .add_component(BoxCollider {
+                        surface,
+                        ..BoxCollider::default()
+                    }),
             };
         });
     }
@@ -391,9 +418,7 @@ fn main() {
     // asked for — which is what makes the editor's play button and this
     // binary show the same thing.
     match args.shapes {
-        _ if let Some(n) = args.physics => {
-            build_physics_scene(n, args.piles, args.physics_shape, args.terrain, &root)
-        }
+        _ if let Some(n) = args.physics => build_physics_scene(&args, n, &root),
         _ if let Some(rate) = args.fountain => load_fountain(rate, !args.untimed_rays, &root),
         1 => load_startup(&root),
         n => {

@@ -21,7 +21,7 @@ inside it.
 | `editor::new_project` | [editor/new_project.md](editor/new_project.md) | 110 | — |
 | `editor::settings` | [editor/settings.md](editor/settings.md) | 111 | `Settings` |
 | `engine` | [engine.md](engine.md) | 386 | — |
-| `engine-core::component` | [engine-core/component.md](engine-core/component.md) | 1555 | `Component`, `ComponentRef`, `ComponentRegistry`, `ComponentStorage`, `Entity`, `EntityMut`, `EntityRef`, `EntityView`, `OnChange`, `SpawnMany`, `System`, `World` |
+| `engine-core::component` | [engine-core/component.md](engine-core/component.md) | 1593 | `Component`, `ComponentRef`, `ComponentRegistry`, `ComponentStorage`, `Entity`, `EntityMut`, `EntityRef`, `EntityView`, `OnChange`, `SpawnMany`, `System`, `World` |
 | `engine-core::mesh` | [engine-core/mesh.md](engine-core/mesh.md) | 223 | `Aabb`, `Mesh`, `Vertex` |
 | `engine-core::transform` | [engine-core/transform.md](engine-core/transform.md) | 1325 | `Children`, `Dirty`, `Lookup`, `Name`, `Path`, `PerfCounter`, `PerfCounterDisplay`, `StaticPerfCounters`, `Symbol`, `Transform`, `TransformGuard`, `TransformHierarchy`, `WorldId`, `_Transform` |
 | `engine-core::util` | [engine-core/util/index.md](engine-core/util/index.md) | 833 | `Avail`, `BackendKind`, `BitmapTaskLayout`, `Config`, `Container`, `Cpu`, `DispatchTiming`, `MempolicyGuard`, `NumaNode`, `NumaTopology`, `Placed`, `Pool`, `PoolConfig`, `Scope`, +6 more |
@@ -44,13 +44,13 @@ inside it.
 | `engine-physics::native` | [engine-physics/native.md](engine-physics/native.md) | 758 | — |
 | `engine-physics::backend` | [engine-physics/backend.md](engine-physics/backend.md) | 290 | `Backend`, `BodyDesc`, `BodyKind`, `PhysicsBackend`, `Pushed`, `Shape`, `ShapeDesc`, `TriMesh` |
 | `engine-physics::components` | [engine-physics/components.md](engine-physics/components.md) | 276 | `BoxCollider`, `CapsuleCollider`, `MeshCollider`, `RigidBody`, `SphereCollider`, `Surface` |
-| `engine-physics::lib` | [engine-physics/lib.md](engine-physics/lib.md) | 124 | — |
-| `engine-physics::par` | [engine-physics/par.md](engine-physics/par.md) | 209 | — |
+| `engine-physics::lib` | [engine-physics/lib.md](engine-physics/lib.md) | 127 | — |
+| `engine-physics::par` | [engine-physics/par.md](engine-physics/par.md) | 220 | — |
 | `engine-physics::push` | [engine-physics/push.md](engine-physics/push.md) | 124 | — |
 | `engine-physics::query` | [engine-physics/query.md](engine-physics/query.md) | 271 | `BodyState`, `Hit`, `Snapshot` |
 | `engine-physics::rapier` | [engine-physics/rapier.md](engine-physics/rapier.md) | 66 | — |
 | `engine-physics::read_mostly` | [engine-physics/read_mostly.md](engine-physics/read_mostly.md) | 129 | — |
-| `engine-physics::system` | [engine-physics/system.md](engine-physics/system.md) | 151 | `Physics` |
+| `engine-physics::system` | [engine-physics/system.md](engine-physics/system.md) | 171 | `Physics` |
 | `engine-render::assets` | [engine-render/assets.md](engine-render/assets.md) | 574 | `GpuMaterial`, `GpuMaterialStore`, `GpuMeshStore`, `GpuTextureStore`, `MeshTableEntry` |
 | `engine-render::ui` | [engine-render/ui/index.md](engine-render/ui/index.md) | 1089 | `BarMenu`, `Button`, `ButtonStyle`, `Checkbox`, `CheckboxStyle`, `DockSpace`, `DockStyle`, `Drag`, `DragNode`, `DragPanel`, `DropMark`, `Dropped`, `Event`, `Events`, +48 more |
 | `engine-render::camera` | [engine-render/camera.md](engine-render/camera.md) | 1274 | `CameraHandle`, `CameraResolution`, `CameraSceneResources`, `CameraState`, `DrawPlan`, `RenderCamera`, `WorldSource` |

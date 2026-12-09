@@ -18,6 +18,7 @@ impl Shared<'a, T>
   pub fn new(s: &'a mut [T]) -> Self
   pub unsafe fn get(&self, i: usize) -> &mut T
   pub unsafe fn slice(&self, r: Range<usize>) -> &mut [T]
+  pub unsafe fn peek(&self, i: usize) -> &T
   pub unsafe fn read(&self, i: usize) -> T where T: Copy,
   pub unsafe fn write(&self, i: usize, v: T)
 ```

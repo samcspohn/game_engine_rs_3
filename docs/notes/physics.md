@@ -20,8 +20,9 @@ see [physics-million-awake](physics-million-awake.md)) are built today.
   ([frame-loop](frame-loop.md#adding-a-step)). Before each step it runs
   every component's `physics_update` ([pushes](#pushes-and-physics_update)).
 - **The backend list** in `backend.rs`. Built-in engines come first, then any
-  a crate adds with `physics::register(name, make)`. The first, `avbd`, is the
-  default, ahead of `native`, the two `islands` backends and rapier.
+  a crate adds with `physics::register(name, make)`. The first,
+  `islands-async`, is the default, ahead of `avbd`, `native`, `islands` and
+  rapier.
   `ENGINE_PHYSICS=<name>` picks another for every world made after it is read.
   An unknown name panics with the list. It never runs some other backend in
   its place.
@@ -50,6 +51,28 @@ makes them before it steps. Attach, detach, destroy, a copy and a slot reused
 in the same boundary all take that one path. A box spawned with two
 components is built once, and 33k bodies from one batch are one `sync`. A
 `MeshCollider` whose mesh finishes loading goes back on the same list.
+
+- **Edits.** An inspector edit or its undo goes through
+  `World::set_property`, which runs the hook too
+  ([spawn-many](spawn-many.md#change-hooks)). A script that writes a
+  collider's fields calls `World::changed::<T>(entity)`.
+- **Rebuilt bodies keep their motion.** A backend's `insert` over a body it
+  already has keeps that body's velocity and spin, so growing a falling ball
+  doesn't stop it. `sync` keeps the slot generation each body was built for,
+  and removes the old body first when the slot now holds another entity.
+- **Teleports.** Writing a dynamic body's transform doesn't move its body,
+  and the next results overwrite it. `physics::set_pose` writes the
+  transform at the boundary and rebuilds the body there, keeping its
+  velocity. Spotting script writes instead would need a bit per transform
+  write that physics owns, because physics' own write-back sets the
+  renderer's dirty bits and only staging clears them.
+- **A rebuilt body drops its old poses.** Every key `sync` rebuilds goes in
+  `gone`, so the running job's and the next job's results for it are
+  dropped. They still come from the old body and would undo a teleport.
+- **Fixed and kinematic bodies follow their transform.** Each job start reads
+  their global transforms in parallel. A kinematic body sends its pose as its
+  target. A fixed body that moved, or either kind rescaled, goes back on the
+  dirty list and is rebuilt, which wakes the sleepers around both places.
 
 The first hook in a simulating world adds the `Physics` system, found again
 through `World::system_mut`. A world with no physics component never gets
@@ -241,6 +264,35 @@ it race the frame's spawns, removals and `update`s for the same components.
   mass and carrying the body's weight, pulls the grabbed point to the
   cursor's ray with a force and a torque.
 
+## Bounce
+
+`native` bounces in its own solver, after Box2D. `avbd` and the `islands`
+backends solve positions, so a bounce is set on the velocities after.
+
+- **Before the solve,** each point of a contact with restitution that closes
+  faster than 1 m/s is kept with the speed it closes at, from the step's
+  starting velocities.
+- **After the solve,** each kept point whose contact pushed gets an impulse
+  along the normal that sends the two bodies apart at restitution × that
+  speed, in one pass in order, as Box2D does.
+- **Why not in the solve.** A position solve stops a body at the surface,
+  because a contact only forbids overlap and resting there is the least
+  motion. Asking it instead to move the bodies apart by restitution × speed
+  × dt mixes in the gap closed before the hit, so a ball meeting the floor
+  halfway through a step at restitution 1 leaves with almost no speed.
+  XPBD sets its bounce after the position solve too.
+- **Groups.** Bounces that share a moving body are joined with `native`'s
+  union-find, and each group runs in order on one thread while groups run
+  side by side. Fixed, kinematic and sleeping ends are only read, so the
+  result matches one pass in order. On 1M balls in 1,024 piles at
+  restitution 0.5 (`--restitution 0.5` on the bench), the pass took 276 ms a
+  step on one thread while the piles fell, and takes 7.9 ms.
+- **Cost.** The backend counts bodies with a bouncy shape, and without any
+  it skips both passes.
+- A ball dropped 5 m at restitution 0.8 rebounds 2.8 m in `avbd` and 3.1 m in
+  `native`, against the exact 3.2 m. A step loses about v·dt/2 of height
+  on the way up, and `native`'s substeps lose less.
+
 ## Rolling resistance
 
 Friction stops a ball sliding but not rolling, so before this a ball pile
@@ -341,6 +393,8 @@ id to both components.
   `assets/capsule/capsule.obj`, which fits `CapsuleCollider`'s default.
 - The bench prints how many bodies end above 1.2 m, the highest, and how many
   fell below the floor, so a faster backend can't hide a worse pile.
+- `--restitution R` on either gives every body and the ground that
+  restitution, so the piles bounce as they land.
 - `--terrain` on either drops the bodies on generated hills, a triangle mesh
   of 820k triangles at 1M bodies, instead of the flat ground.
 

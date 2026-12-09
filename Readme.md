@@ -211,16 +211,17 @@ see [gpu-driven rendering](docs/notes/gpu-driven-rendering.md).
 `RigidBody` and `BoxCollider` / `SphereCollider` / `CapsuleCollider` /
 `MeshCollider` (a mesh asset's triangles, for fixed and kinematic bodies) are
 components, stepped by a per-world `Physics` system through a batch-shaped
-`PhysicsBackend` trait. `ENGINE_PHYSICS` picks `avbd` (the default), the
-engine's own backend with an augmented vertex block descent solver, `native`,
-the same backend with a Box2D-style solver, `islands` and `islands-async`,
-`avbd`'s solve run block by block over islands, or rapier. The step is 1/30 s
-unless `project.json`'s `physics_step` or `set_step_size` sets it.
+`PhysicsBackend` trait. `ENGINE_PHYSICS` picks `islands-async` (the default)
+or `islands`, which run `avbd`'s solve block by block over islands, `avbd`,
+the engine's own backend with an augmented vertex block descent solver,
+`native`, the same backend with a Box2D-style solver, or rapier. The step is
+1/30 s unless `project.json`'s `physics_step` or `set_step_size` sets it.
 `physics::raycast` finds the nearest body a ray hits in the last finished
 step, walking `native`'s own broadphase trees. Rapier has no queries.
 test-game's `--fountain N` times them with N ray-casting cubes a second.
 `Component::physics_update` runs once before each step, and `add_force`,
-`add_impulse` and `set_velocity` act in that step. `--example bench` times
+`add_impulse` and `set_velocity` act in that step, and `set_pose` teleports a
+body. `--example bench` times
 every registered one on the same scene. See [physics](docs/notes/physics.md).
 
 ## engine-render

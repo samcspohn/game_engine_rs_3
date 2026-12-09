@@ -303,10 +303,11 @@ impl Step {
                 let mut now = None;
                 w.entity(e).inspect(|c| {
                     if c.type_name() == *ty {
-                        now = c.get(prop).filter(|_| c.set(prop, value.clone(), &t));
+                        now = c.get(prop);
                     }
                 });
-                *value = now?;
+                let now = now.filter(|_| w.set_property(e, ty, prop, value))?;
+                *value = now;
                 Some(e)
             }
             Step::Name { path, name } => {

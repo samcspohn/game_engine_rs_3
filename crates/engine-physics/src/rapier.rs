@@ -50,6 +50,9 @@ fn pose(position: Vec3, rotation: Quat) -> Pose {
 
 impl PhysicsBackend for Rapier {
     fn insert(&mut self, key: u32, body: &BodyDesc) {
+        let was = self.handles.get(key as usize).copied().flatten();
+        let was = was.and_then(|h| self.world.bodies.get(h));
+        let (velocity, spin) = was.map_or(Default::default(), |rb| (rb.linvel(), rb.angvel()));
         self.remove(key);
         let builder = match body.kind {
             BodyKind::Dynamic => RigidBodyBuilder::dynamic(),
@@ -60,6 +63,8 @@ impl PhysicsBackend for Rapier {
             .pose(pose(body.position, body.rotation))
             .linear_damping(body.linear_damping)
             .angular_damping(body.angular_damping)
+            .linvel(velocity)
+            .angvel(spin)
             .user_data(key as u128);
         let handle = self.world.insert_body(rb);
         for s in &body.shapes {

@@ -134,6 +134,11 @@ echoing what was typed** — so a `set` that refuses is visible as the field
 reverting to the live value. Rows are keyed by `(type_name, prop)` and not by
 position, because `inspect` walks a `HashMap`.
 
+An edit, and its undo, goes through `World::set_property`, which sets the
+value and queues the type's `ON_CHANGE` hook for the entity
+([spawn-many](spawn-many.md#change-hooks)). So physics rebuilds an edited
+collider during play, as it would one just added.
+
 ## From extension to kind
 
 A drop target asks for an `AssetKind`. A file in the browser is an extension.

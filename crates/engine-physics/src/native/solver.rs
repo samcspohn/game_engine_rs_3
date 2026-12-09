@@ -15,7 +15,7 @@ const CONTACT_HERTZ: f32 = 30.0;
 const DAMPING_RATIO: f32 = 10.0;
 /// The fastest an overlap is pushed apart, in m/s.
 const PUSH_OUT: f32 = 3.0;
-const RESTITUTION_THRESHOLD: f32 = 1.0;
+pub(super) const RESTITUTION_THRESHOLD: f32 = 1.0;
 const MAX_ROTATION: f32 = 0.25 * PI;
 /// Constraints that didn't get one of these colors are solved on one thread.
 const MAX_COLORS: usize = 64;

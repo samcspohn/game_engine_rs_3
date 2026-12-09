@@ -68,6 +68,11 @@ added to or removed from since the last one, however the change happened.
 Fills, copies, destroys, `add_component` and `remove_component` collect the
 slots, and the next boundary hands each hook its list once. Physics uses it
 to rebuild a whole batch's bodies in one pass ([physics](physics.md)).
+
+A field edit reaches the hook too. `World::set_property`, which the inspector
+and undo use, sets a property and queues the hook for that slot. A script that
+writes a component's fields calls `World::changed::<T>(entity)`. Without it,
+nothing learns of a plain field write.
  `MeshRenderer::many(mesh, n)` takes all `n` mesh references in one
 lock, because `Clone` and `from_id` lock the asset registry per renderer.
 

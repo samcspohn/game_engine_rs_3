@@ -17,6 +17,7 @@ impl Drop for Finished
 impl Physics
   pub fn new(backend: backend::Backend, world: WorldId) -> Self
   pub fn backend_name(&self) -> &'static str
+  pub fn set_pose(world: &World, entity: Entity, position: Vec3, rotation: Quat)
 impl Drop for Physics
 impl System for Physics
 impl Trace

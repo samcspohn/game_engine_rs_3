@@ -93,6 +93,8 @@ impl World
   pub fn build(&mut self, entity: Entity, build: impl FnOnce(EntityMut))
   pub fn then(&self, f: impl FnOnce() + Send + 'static)
   pub fn mutate(&self, f: impl FnOnce(&mut World) + Send + 'static)
+  pub fn set_property(&self, entity: Entity, ty: &str, prop: &str, value: &Value) -> bool
+  pub fn changed<T: Component + 'static>(&self, entity: Entity)
   pub fn destroy(&self, entity: Entity)
   pub fn new_entity(&mut self, t: _Transform) -> Entity
   pub fn add_component<T>(&mut self, entity: Entity, mut component: T) where T: Component + Clone + Send + Sync + 'static,

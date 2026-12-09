@@ -531,11 +531,7 @@ impl InspectorPanel {
         let before = value(&w, e, ty, prop);
         match ty == TRANSFORM {
             true => set_trs(&t, prop, &v),
-            false => w.entity(e).inspect(|c| {
-                if c.type_name() == ty {
-                    c.set(prop, v.clone(), &t);
-                }
-            }),
+            false => _ = w.set_property(e, ty, prop, &v),
         }
         if let (Some(before), Some(e)) = (before, EntityRef::new(&w, e))
             && value(&w, e.entity(), ty, prop).as_ref() != Some(&before)

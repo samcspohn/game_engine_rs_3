@@ -22,6 +22,8 @@ use crate::query::{self, Bodies, Snapshot};
 
 /// The step when neither the project's `physics_step` nor [`set_step_size`] sets one.
 pub const STEP: f32 = 1.0 / 30.0;
+/// A key's generation before any body was built for it.
+const NONE: u32 = u32::MAX;
 /// The bits of the step every world takes, 0 until it is first read or set.
 static STEP_SIZE: AtomicU32 = AtomicU32::new(0);
 
@@ -93,7 +95,10 @@ pub struct Physics {
     gone: BTreeSet<u32>,
     /// Keys the running job removes after its step, so its results still hold their poses.
     going: BTreeSet<u32>,
-    kinematic: BTreeSet<u32>,
+    /// Fixed and kinematic bodies by key, as last described.
+    placed: Vec<Placed>,
+    /// By key, the slot generation its body was built for, so a new entity in a reused slot starts at rest.
+    born: Vec<u32>,
     /// Bodies built without their `MeshCollider`'s mesh, which is still loading.
     loading: Vec<(u32, MeshId)>,
     /// Keys to rebuild at the boundary, where a queued `sync` takes them.
@@ -112,6 +117,14 @@ pub struct Physics {
     /// Off with `ENGINE_PHYSICS_INTERPOLATE=0`, so frames write each finished step once as it comes.
     interpolate: bool,
     trace: Option<Trace>,
+}
+
+/// A fixed or kinematic body's global transform when it was built, so a move or rescale rebuilds it.
+struct Placed {
+    key: u32,
+    kinematic: bool,
+    pose: (Vec3, Quat),
+    scale: Vec3,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -199,7 +212,8 @@ impl Physics {
             changes: Vec::new(),
             gone: BTreeSet::new(),
             going: BTreeSet::new(),
-            kinematic: BTreeSet::new(),
+            placed: Vec::new(),
+            born: Vec::new(),
             loading: Vec::new(),
             dirty: Vec::new(),
             pending: 0.0,
@@ -347,6 +361,20 @@ impl Physics {
     }
 }
 
+/// Moves `entity` and its body to a global pose at the next boundary, keeping its velocity.
+/// Note: the body is rebuilt there, so a teleport costs about what a spawn does.
+pub fn set_pose(world: &World, entity: Entity, position: Vec3, rotation: Quat) {
+    let Some(g) = world.hierarchy().generation(entity.id) else {
+        return;
+    };
+    world.mutate(move |w| {
+        if w.hierarchy().generation(entity.id) == Some(g) {
+            write_global(w.hierarchy(), entity.id, position, rotation, &mut None);
+            resync(w, &[entity.id]);
+        }
+    });
+}
+
 /// Queues the bodies of `ids` to be rebuilt from their components, once at this boundary's next pass.
 pub(crate) fn resync(world: &mut World, ids: &[u32]) {
     let Some(b) = backend::selected().filter(|_| world.simulating()) else {
@@ -373,24 +401,53 @@ fn sync(world: &mut World) {
     ids.dedup();
     let w = &*world;
     let found = global::parallel_map(ids.len(), 64, |k| describe(w, Entity::new(ids[k])));
+    let h = world.hierarchy();
+    let generation: Vec<u32> = ids
+        .iter()
+        .map(|&e| h.generation(e).unwrap_or(NONE))
+        .collect();
+    let scale = |e: u32| {
+        h.get_transform(e)
+            .map_or(Vec3::ONE, |t| t.lock().get_global_scale())
+    };
+    let placed: Vec<Placed> = (ids.iter().zip(&found))
+        .filter_map(|(&key, (body, _))| {
+            let b = body.as_ref().filter(|b| b.kind != BodyKind::Dynamic)?;
+            let kinematic = b.kind == BodyKind::Kinematic;
+            let (pose, scale) = ((b.position, b.rotation), scale(key));
+            Some(Placed {
+                key,
+                kinematic,
+                pose,
+                scale,
+            })
+        })
+        .collect();
     let id = world.id();
     let physics = world.system_mut::<Physics>().unwrap();
     physics.loading.retain(|l| ids.binary_search(&l.0).is_err());
-    for (&e, found) in ids.iter().zip(found) {
+    physics
+        .placed
+        .retain(|p| ids.binary_search(&p.key).is_err());
+    physics.placed.extend(placed);
+    physics.placed.sort_unstable_by_key(|p| p.key);
+    if let Some(&last) = ids.last() {
+        physics
+            .born
+            .resize(physics.born.len().max(last as usize + 1), NONE);
+    }
+    for ((&e, found), g) in ids.iter().zip(found).zip(generation) {
         let (body, loading) = found;
-        physics.kinematic.remove(&e);
         physics.loading.extend(loading.map(|m| (e, m)));
-        match body {
-            Some(body) => {
-                if body.kind == BodyKind::Kinematic {
-                    physics.kinematic.insert(e);
-                }
-                physics.changes.push(Change::Insert(e, body));
-            }
-            None => {
-                physics.changes.push(Change::Remove(e));
-                physics.gone.insert(e);
-            }
+        // Note: a backend keeps a rebuilt body's motion, so another entity's body goes first.
+        let born = std::mem::replace(&mut physics.born[e as usize], g);
+        if born != g || body.is_none() {
+            physics.changes.push(Change::Remove(e));
+        }
+        // Note: poses the old body is still getting would undo a teleport.
+        physics.gone.insert(e);
+        if let Some(body) = body {
+            physics.changes.push(Change::Insert(e, body));
         }
         physics.forget(e);
     }
@@ -576,11 +633,24 @@ impl System for Physics {
         if steps > 0 {
             world.physics_update(step);
         }
-        for &k in &self.kinematic {
-            if let Some(t) = h.get_transform(k) {
-                let g = t.lock();
-                let pose = (g.get_global_position(), g.get_global_rotation());
-                self.changes.push(Change::Kinematic(k, pose.0, pose.1));
+        let placed = &self.placed;
+        let now = global::parallel_map(placed.len(), 1024, |i| {
+            let t = h.get_transform(placed[i].key)?;
+            let g = t.lock();
+            Some((
+                (g.get_global_position(), g.get_global_rotation()),
+                g.get_global_scale(),
+            ))
+        });
+        for (p, now) in placed.iter().zip(now) {
+            let Some((pose, scale)) = now else { continue };
+            if scale != p.scale || (!p.kinematic && pose != p.pose) {
+                if self.dirty.is_empty() {
+                    world.mutate(sync);
+                }
+                self.dirty.push(p.key);
+            } else if p.kinematic {
+                self.changes.push(Change::Kinematic(p.key, pose.0, pose.1));
             }
         }
         let pushes = match steps {
@@ -690,6 +760,108 @@ mod tests {
         frame(&w);
         let physics = unsafe { w.get_mut() }.system_mut::<Physics>().unwrap();
         assert_eq!(physics.job.lock().unwrap().backend.len(), 1);
+    }
+
+    /// A ground slab under the origin with its top at 0, and a ball of radius 1 at `y`. Returns both.
+    fn ball_over_ground(w: &WorldHandle, y: f32) -> (Entity, Entity) {
+        let ids = Arc::new([AtomicU32::new(0), AtomicU32::new(0)]);
+        let ground = _Transform {
+            position: Vec3::new(0.0, -1.0, 0.0),
+            scale: Vec3::new(10.0, 1.0, 10.0),
+            .._Transform::default()
+        };
+        let seen = ids.clone();
+        w.spawn(ground, move |mut e| {
+            seen[0].store(e.id().id, Ordering::Relaxed);
+            e.add_component(BoxCollider::default());
+        });
+        let seen = ids.clone();
+        w.spawn(
+            _Transform {
+                position: Vec3::Y * y,
+                .._Transform::default()
+            },
+            move |mut e| {
+                seen[1].store(e.id().id, Ordering::Relaxed);
+                e.add_component(RigidBody::default())
+                    .add_component(SphereCollider::default());
+            },
+        );
+        frame(w);
+        let id = |i: usize| Entity::new(ids[i].load(Ordering::Relaxed));
+        (id(0), id(1))
+    }
+
+    #[test]
+    fn an_edit_and_a_moved_fixed_body_rebuild_their_bodies() {
+        let _ = global::init(BackendKind::MyPool, 4);
+        let w = engine_core::new_world();
+        let (ground, ball) = ball_over_ground(&w, 3.0);
+        let y = |w: &WorldHandle| w.entity(ball).transform().lock().get_position().y;
+        (0..120).for_each(|_| frame(&w));
+        assert!((y(&w) - 1.0).abs() < 0.05, "resting at {}", y(&w));
+
+        let radius = engine_core::Value::F32(2.0);
+        assert!(w.set_property(ball, "SphereCollider", "radius", &radius));
+        (0..120).for_each(|_| frame(&w));
+        assert!(
+            (y(&w) - 2.0).abs() < 0.05,
+            "a grown ball rests at {}",
+            y(&w)
+        );
+
+        w.entity(ground)
+            .transform()
+            .lock()
+            .set_position(Vec3::new(0.0, -11.0, 0.0));
+        (0..120).for_each(|_| frame(&w));
+        assert!(
+            (y(&w) + 8.0).abs() < 0.05,
+            "a ball on a lowered ground rests at {}",
+            y(&w)
+        );
+    }
+
+    #[test]
+    fn a_teleported_body_lands_where_it_was_sent_and_keeps_falling() {
+        let _ = global::init(BackendKind::MyPool, 4);
+        let w = engine_core::new_world();
+        let (_, ball) = ball_over_ground(&w, 100.0);
+        (0..30).for_each(|_| frame(&w));
+        set_pose(
+            unsafe { w.get_mut() },
+            ball,
+            Vec3::new(3.0, 50.0, 0.0),
+            Quat::IDENTITY,
+        );
+        (0..3).for_each(|_| frame(&w));
+        let p = w.entity(ball).transform().lock().get_position();
+        assert!(p.x == 3.0 && p.y < 50.0 && p.y > 45.0, "sent to {p}");
+        let v = query::body(unsafe { w.get_mut() }, ball)
+            .expect("the ball has a body")
+            .velocity;
+        assert!(v.y < -9.0, "falling at {v} after its teleport");
+        (0..240).for_each(|_| frame(&w));
+        let p = w.entity(ball).transform().lock().get_position();
+        assert!(
+            (p - Vec3::new(3.0, 1.0, 0.0)).length() < 0.05,
+            "landed at {p}"
+        );
+    }
+
+    #[test]
+    fn an_edit_keeps_a_falling_body_s_speed() {
+        let _ = global::init(BackendKind::MyPool, 4);
+        let w = engine_core::new_world();
+        let (_, ball) = ball_over_ground(&w, 100.0);
+        (0..30).for_each(|_| frame(&w));
+        let radius = engine_core::Value::F32(0.5);
+        assert!(w.set_property(ball, "SphereCollider", "radius", &radius));
+        (0..3).for_each(|_| frame(&w));
+        let v = query::body(unsafe { w.get_mut() }, ball)
+            .expect("the ball has a body")
+            .velocity;
+        assert!(v.y < -9.0, "falling at {v} after its edit");
     }
 
     #[test]

@@ -12,7 +12,8 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use glam::{Mat3, Mat3A, Quat, Vec2, Vec3, Vec3A};
 
 use super::contacts::Contacts;
-use super::{Body, Contact, Laps, SLOP, prefetch};
+use super::solver::RESTITUTION_THRESHOLD;
+use super::{Body, Contact, Laps, NONE, SLOP, find, prefetch, union};
 use crate::backend::BodyKind;
 use crate::par::{self, Placed, Shared};
 
@@ -450,6 +451,129 @@ pub(super) fn solve(
         }
     });
     laps.lap("avbd finish");
+}
+
+/// A point of a bouncy contact that was closing faster than `RESTITUTION_THRESHOLD` when the step began.
+pub(super) struct Bounce {
+    a: u32,
+    b: u32,
+    contact: u32,
+    point: u8,
+    normal: Vec3,
+    ra: Vec3,
+    rb: Vec3,
+    /// The normal speed the step began with, times the contact's restitution.
+    rebound: f32,
+}
+
+/// Note: reads the velocities the step begins with, so call it before the solve.
+pub(super) fn bounces(bodies: &[Body], contacts: &Contacts) -> Vec<Bounce> {
+    par::collect(contacts.len(), par::BODIES, |r| {
+        let bouncy = contacts.range(r).filter(|(_, c)| c.restitution > 0.0);
+        let mut out = Vec::new();
+        for (i, c) in bouncy {
+            let (a, b) = (&bodies[c.a as usize], &bodies[c.b as usize]);
+            for (j, p) in c.points[..c.count].iter().enumerate() {
+                let (ra, rb) = (p.position - a.position, p.position - b.position);
+                let v = b.velocity + b.spin.cross(rb) - a.velocity - a.spin.cross(ra);
+                let speed = c.normal.dot(v);
+                if speed < -RESTITUTION_THRESHOLD {
+                    out.push(Bounce {
+                        a: c.a,
+                        b: c.b,
+                        contact: i as u32,
+                        point: j as u8,
+                        normal: c.normal,
+                        ra,
+                        rb,
+                        rebound: -c.restitution * speed,
+                    });
+                }
+            }
+        }
+        out
+    })
+}
+
+/// Sends each bounce apart at its rebound, if its contact pushed during the solve.
+/// Note: one pass in order, as Box2D does. Bounces joined by moving bodies form a group, and groups run apart.
+pub(super) fn bounce(bodies: &mut [Body], contacts: &Contacts, bounces: &[Bounce]) {
+    if bounces.is_empty() {
+        return;
+    }
+    let moves = |k: u32| solved(&bodies[k as usize]) && bodies[k as usize].awake;
+    let parent = par::fill(bodies.len(), par::BODIES, |k| AtomicU32::new(k as u32));
+    par::split(bounces.len(), par::BODIES, |r| {
+        let both = bounces[r].iter().filter(|x| moves(x.a) && moves(x.b));
+        both.for_each(|x| union(&parent, x.a, x.b));
+    });
+    // Note: each group's bounces are chained from its root, and the first bounce chained reports the group.
+    let head = par::fill(bodies.len(), par::BODIES, |_| AtomicU32::new(NONE));
+    let next = par::fill(bounces.len(), par::BODIES, |_| AtomicU32::new(NONE));
+    let groups: Vec<u32> = par::collect(bounces.len(), par::BODIES, |r| {
+        let each = r.filter_map(|i| {
+            let x = &bounces[i];
+            let end = [x.a, x.b].into_iter().find(|&k| moves(k))?;
+            let g = find(&parent, end);
+            let was = head[g as usize].swap(i as u32, Ordering::Relaxed);
+            next[i].store(was, Ordering::Relaxed);
+            (was == NONE).then_some(g)
+        });
+        each.collect()
+    });
+    let bs = Shared::new(bodies);
+    par::split(groups.len(), GROUPS, |r| {
+        let mut list = Vec::new();
+        for &g in &groups[r] {
+            list.clear();
+            let mut i = head[g as usize].load(Ordering::Relaxed);
+            while i != NONE {
+                list.push(i);
+                i = next[i as usize].load(Ordering::Relaxed);
+            }
+            list.sort_unstable();
+            for &i in &list {
+                // SAFETY: a group's moving bodies are its own, and nothing writes a body that doesn't move.
+                unsafe { send_apart(&bs, contacts, &bounces[i as usize]) };
+            }
+        }
+    });
+}
+
+const GROUPS: par::Work = par::Work {
+    grain: 1,
+    per_thread: 16,
+};
+
+/// SAFETY: no other thread uses `x`'s moving bodies, or writes its other ends.
+unsafe fn send_apart(bs: &Shared<'_, Body>, contacts: &Contacts, x: &Bounce) {
+    let pushed = contacts.get(x.contact as usize).points[x.point as usize].normal_impulse < 0.0;
+    let inverse = |b: &Body| match solved(b) && b.awake {
+        true => {
+            let r = Mat3::from_quat(b.rotation);
+            let i = r * Mat3::from_diagonal(b.inv_inertia) * r.transpose();
+            (b.inv_mass, i)
+        }
+        false => (0.0, Mat3::ZERO),
+    };
+    let (a, b) = unsafe { (bs.peek(x.a as usize), bs.peek(x.b as usize)) };
+    let ((ma, ia), (mb, ib)) = (inverse(a), inverse(b));
+    let n = x.normal;
+    let (ca, cb) = (x.ra.cross(n), x.rb.cross(n));
+    let w = ma + mb + ca.dot(ia * ca) + cb.dot(ib * cb);
+    let v = b.velocity + b.spin.cross(x.rb) - a.velocity - a.spin.cross(x.ra);
+    let impulse = (x.rebound - n.dot(v)) / w;
+    if !pushed || w == 0.0 || impulse <= 0.0 {
+        return;
+    }
+    if ma > 0.0 {
+        let a = unsafe { bs.get(x.a as usize) };
+        (a.velocity, a.spin) = (a.velocity - n * (ma * impulse), a.spin - ia * ca * impulse);
+    }
+    if mb > 0.0 {
+        let b = unsafe { bs.get(x.b as usize) };
+        (b.velocity, b.spin) = (b.velocity + n * (mb * impulse), b.spin + ib * cb * impulse);
+    }
 }
 
 pub(super) fn iterations() -> u32 {

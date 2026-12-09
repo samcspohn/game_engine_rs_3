@@ -495,6 +495,12 @@ impl<'a, T> Shared<'a, T> {
         unsafe { std::slice::from_raw_parts_mut(self.ptr.add(r.start), r.len()) }
     }
 
+    /// SAFETY: no other thread writes index `i` while the reference lives.
+    pub unsafe fn peek(&self, i: usize) -> &T {
+        assert!(i < self.len);
+        unsafe { &*self.ptr.add(i) }
+    }
+
     /// SAFETY: no other thread writes index `i` at the same time.
     pub unsafe fn read(&self, i: usize) -> T
     where

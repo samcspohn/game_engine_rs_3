@@ -20,7 +20,7 @@ use std::time::Instant;
 
 use parking_lot::Mutex;
 
-use crate::reflect::Export;
+use crate::reflect::{Export, Value};
 use crate::transform::{
     _Transform, Lookup, Name, ROOT, Transform, TransformHierarchy, WorldId, compute::PerfCounter,
 };
@@ -336,6 +336,24 @@ impl World {
     /// what only `&mut World` can do and no single entity owns.
     pub fn mutate(&self, f: impl FnOnce(&mut World) + Send + 'static) {
         self.to_spawn.lock().push(Pending::Then(Box::new(f)));
+    }
+
+    /// Sets `prop` on `entity`'s component of exported type `ty`, and runs that type's `ON_CHANGE` on it at the boundary.
+    /// Note: `false` when no component of `ty` took the value.
+    pub fn set_property(&self, entity: Entity, ty: &str, prop: &str, value: &Value) -> bool {
+        let t = self.hierarchy.get_transform_unchecked(entity.id);
+        let Some(i) = self.registry.set(entity.id, ty, prop, value, &t) else {
+            return false;
+        };
+        self.mutate(move |w| w.registry.touch(entity.id, i));
+        true
+    }
+
+    /// Runs `T`'s `ON_CHANGE` on `entity` at the boundary, for a script that changed its fields.
+    pub fn changed<T: Component + 'static>(&self, entity: Entity) {
+        if let Some(i) = self.registry.index_of::<T>() {
+            self.mutate(move |w| w.registry.touch(entity.id, i));
+        }
     }
 
     /// Remove `entity` and its subtree at the next frame boundary.

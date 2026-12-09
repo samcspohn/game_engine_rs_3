@@ -23,7 +23,7 @@ use std::{
 use parking_lot::Mutex;
 
 use crate::{
-    reflect::Export,
+    reflect::{Export, Value},
     transform::{ITEMS_PER_THREAD, Transform, TransformHierarchy, compute::PerfCounter},
     util::{
         parallel,
@@ -895,6 +895,33 @@ impl ComponentRegistry {
                 *bits &= *bits - 1;
             }
         }
+    }
+
+    /// Sets `prop` on slot `idx`'s component whose exported type is `ty`, and returns its storage if it took the value.
+    pub(crate) fn set(
+        &self,
+        idx: u32,
+        ty: &str,
+        prop: &str,
+        v: &Value,
+        t: &Transform,
+    ) -> Option<usize> {
+        self.present(idx).find(|&i| {
+            let mut took = false;
+            let set =
+                &mut |c: &mut dyn Export| took = c.type_name() == ty && c.set(prop, v.clone(), t);
+            self.storages[i].inspect(idx, set);
+            took
+        })
+    }
+
+    pub(crate) fn index_of<T: 'static>(&self) -> Option<usize> {
+        self.by_type.get(&TypeId::of::<T>()).copied()
+    }
+
+    /// Queues storage `i`'s `ON_CHANGE` hook for slot `idx`, after its fields changed.
+    pub(crate) fn touch(&mut self, idx: u32, i: usize) {
+        self.note(i, std::iter::once(idx));
     }
 
     /// Hand every component attached to `idx` to `f`, in the order their

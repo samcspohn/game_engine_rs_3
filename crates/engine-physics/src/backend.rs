@@ -67,7 +67,7 @@ pub struct BodyDesc {
 
 /// A physics engine's world. `key` is the entity's slot index.
 pub trait PhysicsBackend: Send {
-    /// Replaces any body already at `key`.
+    /// Replaces any body already at `key`, keeping its velocity and spin.
     fn insert(&mut self, key: u32, body: &BodyDesc);
     /// Note: a key with no body is ignored.
     fn remove(&mut self, key: u32);
@@ -110,6 +110,10 @@ pub struct Backend {
 
 const BUILTIN: &[Backend] = &[
     Backend {
+        name: "islands-async",
+        make: crate::native::make_islands_async,
+    },
+    Backend {
         name: "avbd",
         make: crate::native::make_avbd,
     },
@@ -120,10 +124,6 @@ const BUILTIN: &[Backend] = &[
     Backend {
         name: "islands",
         make: crate::native::make_islands,
-    },
-    Backend {
-        name: "islands-async",
-        make: crate::native::make_islands_async,
     },
     #[cfg(feature = "rapier")]
     Backend {

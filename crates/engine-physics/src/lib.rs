@@ -11,9 +11,9 @@ mod native;
 mod par;
 mod push;
 mod query;
-mod read_mostly;
 #[cfg(feature = "rapier")]
 mod rapier;
+mod read_mostly;
 mod system;
 
 pub use backend::{
@@ -25,7 +25,7 @@ pub use components::{
 };
 pub use push::{add_force, add_impulse, add_torque, set_velocity};
 pub use query::{BodyState, Hit, body, raycast};
-pub use system::{Physics, STEP, set_step_size, speed, step_size, steps_per_second};
+pub use system::{Physics, STEP, set_pose, set_step_size, speed, step_size, steps_per_second};
 
 pub fn register_components() {
     static ONCE: std::sync::Once = std::sync::Once::new();

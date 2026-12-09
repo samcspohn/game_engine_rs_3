@@ -151,6 +151,10 @@ struct Contact {
     rolling_penalty: f32,
 }
 
+fn bouncy(b: &Body) -> bool {
+    b.shapes.iter().any(|s| s.restitution > 0.0)
+}
+
 /// Whether leaves neighbouring in tree order are near enough to walk the trees as one box.
 fn compact(group: &[(Aabb, u32)]) -> bool {
     let around = group.iter().fold(group[0].0, |a, (b, _)| a.union(*b));
@@ -395,6 +399,8 @@ struct Native {
     /// Set when a removal moved a body, so `order` no longer holds the right indices.
     order_dirty: bool,
     solver: Solver,
+    /// How many bodies have a shape with restitution, so `avbd` skips looking for bounces without one.
+    bouncy: usize,
     laps: Laps,
 }
 
@@ -1042,6 +1048,8 @@ impl Native {
 
 impl PhysicsBackend for Native {
     fn insert(&mut self, key: u32, desc: &BodyDesc) {
+        let was = self.index_of(key).map(|i| &self.bodies[i]);
+        let (velocity, spin) = was.map_or((Vec3::ZERO, Vec3::ZERO), |b| (b.velocity, b.spin));
         self.remove(key);
         assert!(desc.shapes.len() <= 4, "a body has at most 4 shapes");
         let mesh = desc
@@ -1065,8 +1073,8 @@ impl PhysicsBackend for Native {
             kind: desc.kind,
             position: desc.position,
             rotation: desc.rotation.normalize(),
-            velocity: Vec3::ZERO,
-            spin: Vec3::ZERO,
+            velocity,
+            spin,
             inv_mass: recip(mass),
             inv_inertia: Vec3::new(recip(inertia.x), recip(inertia.y), recip(inertia.z)),
             linear_damping: desc.linear_damping,
@@ -1083,6 +1091,7 @@ impl PhysicsBackend for Native {
             target: None,
         };
         self.serial = self.serial.wrapping_add(1);
+        self.bouncy += bouncy(&body) as usize;
         let (position, rotation) = (body.position, body.rotation);
         self.poses.write(
             key,
@@ -1114,6 +1123,7 @@ impl PhysicsBackend for Native {
         let Some(i) = self.index_of(key) else { return };
         self.wake(i);
         self.mark(i);
+        self.bouncy -= bouncy(&self.bodies[i]) as usize;
         self.bodies.swap_remove(i);
         if let Some(b) = self.bodies.get(i) {
             self.index[b.key as usize] = i as u32;
@@ -1175,6 +1185,15 @@ impl PhysicsBackend for Native {
         let (mut contacts, wake) = self.find_contacts(dt);
         self.laps.lap("sleepers hit");
         let (bodies, g) = (&mut self.bodies, crate::GRAVITY);
+        // Note: `native`'s own solver bounces inside its solve.
+        let bounces = match (&self.solver, self.bouncy) {
+            (Solver::Soft(_), _) | (_, 0) => Vec::new(),
+            _ => {
+                let found = avbd::bounces(bodies, &contacts);
+                self.laps.lap("bounces found");
+                found
+            }
+        };
         match &mut self.solver {
             Solver::Soft(s) => {
                 solver::solve(s, bodies, &awake, &mut contacts, g, dt);
@@ -1184,6 +1203,10 @@ impl PhysicsBackend for Native {
             Solver::Islands(s) => {
                 islands::solve(s, bodies, &awake, &mut contacts, g, dt, &mut self.laps)
             }
+        }
+        if !bounces.is_empty() {
+            avbd::bounce(bodies, &contacts, &bounces);
+            self.laps.lap("bounce");
         }
 
         for (i, p, q) in targets {
@@ -1389,6 +1412,36 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_dropped_ball_bounces_back_to_restitution_squared_of_its_height() {
+        let _lock = lock();
+        for (name, mut w) in solvers() {
+            ground(&mut w);
+            w.bodies[0].shapes[0].restitution = 0.8;
+            let mut d = desc(
+                BodyKind::Dynamic,
+                Vec3::new(0.0, 5.5, 0.0),
+                Shape::Ball { radius: 0.5 },
+            );
+            d.shapes[0].restitution = 0.8;
+            w.insert(0, &d);
+            let (mut landed, mut top) = (false, 0.0f32);
+            for _ in 0..90 {
+                w.step(crate::STEP);
+                let b = &w.bodies[w.index_of(0).unwrap()];
+                landed |= b.velocity.y > 0.0;
+                if landed {
+                    top = top.max(b.position.y - 0.5);
+                }
+            }
+            // Note: 0.8² of the 5 m drop is 3.2 m, less about v·dt/2 that a step loses on the way up.
+            assert!((2.6..3.6).contains(&top), "{name}: rebounded to {top} m");
+            run(&mut w, 600);
+            let b = &w.bodies[w.index_of(0).unwrap()];
+            assert!(b.asleep(), "{name}: still bouncing at {}", b.position);
+        }
+    }
+
+    #[test]
     fn a_rolling_ball_slows_to_a_stop() {
         let _lock = lock();
         for (name, mut w) in solvers() {
@@ -1478,6 +1531,8 @@ pub(crate) mod tests {
                     let at = Vec3::new(x as f32 * 1.1, 1.0 + y as f32 * 1.1, z as f32 * 1.1);
                     let mut d = desc(BodyKind::Dynamic, at, cube(0.5));
                     d.rotation = Quat::from_rotation_y(k as f32 * 0.37);
+                    // Note: bouncy, so the bounce groups run on several threads too.
+                    d.shapes[0].restitution = 0.5;
                     w.insert(k, &d);
                 }
                 run(&mut w, 90);
