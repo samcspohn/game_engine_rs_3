@@ -10,6 +10,7 @@ one item you are changing, not the module to find out what exists.
 pub use refs::{ComponentRef, EntityRef};
 pub use world::{EntityMut, EntityView, SpawnMany, System, World};
 pub trait Component: Export
+pub type OnChange = fn(&mut World, &[u32]);
 pub struct ComponentStorage<T>
 impl ComponentStorage<T>
   pub fn new(has_update: bool) -> Self
@@ -63,10 +64,13 @@ impl ComponentRef<T>
 ### crates/engine-core/src/component/world.rs
 
 ```rust
+impl Batch
 impl Fill for With<T, F>
 pub struct SpawnMany<'w>
 impl SpawnMany<'_>
+  pub fn with_parent(mut self, parent: Entity) -> Self
   pub fn with_transform(mut self, make: impl Fn(usize) -> _Transform + Send + Sync + 'static) -> Self
+  pub fn with_name<N: Into<Name>>(mut self, make: impl Fn(usize) -> N + Send + Sync + 'static) -> Self
   pub fn with<T>(mut self, make: impl Fn(usize) -> T + Send + Sync + 'static) -> Self where T: Component + Clone + Send + Sync + 'static,
   pub fn build(self)
 pub struct World
@@ -82,7 +86,9 @@ impl World
   pub fn entity(&self, entity: Entity) -> EntityView<'_>
   pub fn spawn(&self, t: _Transform, build: impl FnOnce(EntityMut) + Send + 'static)
   pub fn spawn_many(&self, n: usize) -> SpawnMany<'_>
-  pub fn duplicate(&self, src: EntityView, build: impl FnOnce(EntityMut) + Send + 'static)
+  pub fn duplicate_many(&self, entity: Entity, n: usize) -> SpawnMany<'_>
+  pub fn duplicate(&self, entity: Entity, parent: Entity, build: impl FnOnce(EntityMut) + Send + 'static)
+  pub fn copy_from(&self, src: EntityView, parent: Entity, build: impl FnOnce(EntityMut) + Send + 'static)
   pub fn edit(&self, entity: Entity, build: impl FnOnce(EntityMut) + Send + 'static)
   pub fn build(&mut self, entity: Entity, build: impl FnOnce(EntityMut))
   pub fn then(&self, f: impl FnOnce() + Send + 'static)

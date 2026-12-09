@@ -31,7 +31,7 @@ use super::{Component, ComponentRegistry, Entity};
 /// What a queued spawn hands its new entity to.
 type Build = Box<dyn FnOnce(EntityMut) + Send>;
 
-/// A structural change waiting for the frame boundary.
+/// A change waiting for the frame boundary, other than a destroy.
 enum Pending {
     Spawn(_Transform, Build),
     /// The source world is held rather than named: it has to outlive the
@@ -42,9 +42,15 @@ enum Pending {
     /// With the slot's generation when queued, so an edit or a destroy cannot
     /// land on an entity that reused the slot since.
     Edit(Entity, Option<u32>, Build),
-    Destroy(Entity, Option<u32>),
     Then(Box<dyn FnOnce(&mut World) + Send>),
     Many(Batch),
+}
+
+/// Empties `q`, which keeps its size so this frame's queue doesn't regrow.
+fn drain<T>(q: &Mutex<Vec<T>>) -> Vec<T> {
+    let mut q = q.lock();
+    let len = q.len();
+    std::mem::replace(&mut *q, Vec::with_capacity(len))
 }
 
 /// Entities queued by [`World::spawn_many`], built together at the boundary.
@@ -101,7 +107,7 @@ impl SpawnMany<'_> {
     }
 
     pub fn build(self) {
-        self.world.pending.lock().push(Pending::Many(self.batch));
+        self.world.to_spawn.lock().push(Pending::Many(self.batch));
     }
 }
 
@@ -115,7 +121,10 @@ pub struct World {
     perf: Mutex<Option<HashMap<String, PerfCounter>>>,
     /// This world's own handle, for queued work that outlives the frame.
     me: Weak<SyncUnsafeCell<World>>,
-    pending: Mutex<Vec<Pending>>,
+    /// Spawns, copies, edits and `mutate`s, run in the order queued after the destroys.
+    to_spawn: Mutex<Vec<Pending>>,
+    /// Each with its slot's generation when queued, so a slot reused since is left alone.
+    to_destroy: Mutex<Vec<(Entity, Option<u32>)>>,
     systems: Mutex<Vec<Box<dyn System>>>,
 }
 
@@ -133,7 +142,8 @@ impl World {
             simulating: true,
             perf: Mutex::new(None),
             me: Weak::new(),
-            pending: Mutex::new(Vec::new()),
+            to_spawn: Mutex::new(Vec::new()),
+            to_destroy: Mutex::new(Vec::new()),
             systems: Mutex::new(Vec::new()),
         }
     }
@@ -194,7 +204,9 @@ impl World {
     /// Deferred because growing the hierarchy reallocates the SoA a running
     /// sweep is reading — see [`worlds::apply_pending`].
     pub fn spawn(&self, t: _Transform, build: impl FnOnce(EntityMut) + Send + 'static) {
-        self.pending.lock().push(Pending::Spawn(t, Box::new(build)));
+        self.to_spawn
+            .lock()
+            .push(Pending::Spawn(t, Box::new(build)));
     }
 
     /// Spawn `n` unnamed entities at the root, built at the boundary on the pool's threads.
@@ -214,7 +226,7 @@ impl World {
     /// A copy and not a move (ADR-0011 §6): the new subtree is a new identity,
     /// and `src`'s world is untouched.
     pub fn duplicate(&self, src: EntityView, build: impl FnOnce(EntityMut) + Send + 'static) {
-        self.pending.lock().push(Pending::Duplicate(
+        self.to_spawn.lock().push(Pending::Duplicate(
             src.world.handle(),
             src.id,
             Box::new(build),
@@ -228,7 +240,7 @@ impl World {
     /// run before everything else queued.
     pub fn edit(&self, entity: Entity, build: impl FnOnce(EntityMut) + Send + 'static) {
         let g = self.generation(entity);
-        self.pending
+        self.to_spawn
             .lock()
             .push(Pending::Edit(entity, g, Box::new(build)));
     }
@@ -243,7 +255,6 @@ impl World {
         });
     }
 
-    /// Remove `entity` and its subtree at the next frame boundary.
     /// Run `f` at the frame boundary, after everything queued before it.
     pub fn then(&self, f: impl FnOnce() + Send + 'static) {
         self.mutate(move |_| f());
@@ -252,12 +263,13 @@ impl World {
     /// Run `f` on this world at the frame boundary, in queue order — for
     /// what only `&mut World` can do and no single entity owns.
     pub fn mutate(&self, f: impl FnOnce(&mut World) + Send + 'static) {
-        self.pending.lock().push(Pending::Then(Box::new(f)));
+        self.to_spawn.lock().push(Pending::Then(Box::new(f)));
     }
 
+    /// Remove `entity` and its subtree at the next frame boundary.
     pub fn destroy(&self, entity: Entity) {
         let g = self.generation(entity);
-        self.pending.lock().push(Pending::Destroy(entity, g));
+        self.to_destroy.lock().push((entity, g));
     }
 
     fn generation(&self, e: Entity) -> Option<u32> {
@@ -272,15 +284,13 @@ impl World {
     /// Run every queued change; `true` if there was any. A builder may queue
     /// more, which is why the caller loops.
     pub(crate) fn apply_pending(&mut self) -> bool {
-        let queued = std::mem::take(&mut *self.pending.lock());
-        let any = !queued.is_empty();
+        let (doomed, queued) = (drain(&self.to_destroy), drain(&self.to_spawn));
+        let any = !doomed.is_empty() || !queued.is_empty();
         // Note: destroys go first, so this boundary's spawns reuse their slots.
-        let doomed: Vec<u32> = queued
-            .iter()
-            .filter_map(|op| match op {
-                &Pending::Destroy(e, g) if self.is_current(e, g) => Some(e.id),
-                _ => None,
-            })
+        let doomed: Vec<u32> = doomed
+            .into_iter()
+            .filter(|&(e, g)| self.is_current(e, g))
+            .map(|(e, _)| e.id)
             .collect();
         if !doomed.is_empty() {
             let removed = self.hierarchy.remove_many(&doomed);
@@ -297,7 +307,6 @@ impl World {
                 Pending::Duplicate(src, e, build) => (self.copy_subtree(&src, e.id, ROOT), build),
                 Pending::Edit(e, g, build) if self.is_current(e, g) => (e, build),
                 Pending::Edit(..) => continue,
-                Pending::Destroy(..) => continue,
                 Pending::Then(f) => {
                     f(self);
                     continue;

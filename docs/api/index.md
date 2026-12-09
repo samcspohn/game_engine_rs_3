@@ -21,7 +21,7 @@ inside it.
 | `editor::new_project` | [editor/new_project.md](editor/new_project.md) | 110 | — |
 | `editor::settings` | [editor/settings.md](editor/settings.md) | 111 | `Settings` |
 | `engine` | [engine.md](engine.md) | 386 | — |
-| `engine-core::component` | [engine-core/component.md](engine-core/component.md) | 1453 | `Component`, `ComponentRef`, `ComponentRegistry`, `ComponentStorage`, `Entity`, `EntityMut`, `EntityRef`, `EntityView`, `SpawnMany`, `System`, `World` |
+| `engine-core::component` | [engine-core/component.md](engine-core/component.md) | 1555 | `Component`, `ComponentRef`, `ComponentRegistry`, `ComponentStorage`, `Entity`, `EntityMut`, `EntityRef`, `EntityView`, `OnChange`, `SpawnMany`, `System`, `World` |
 | `engine-core::mesh` | [engine-core/mesh.md](engine-core/mesh.md) | 223 | `Aabb`, `Mesh`, `Vertex` |
 | `engine-core::transform` | [engine-core/transform.md](engine-core/transform.md) | 1325 | `Children`, `Dirty`, `Lookup`, `Name`, `Path`, `PerfCounter`, `PerfCounterDisplay`, `StaticPerfCounters`, `Symbol`, `Transform`, `TransformGuard`, `TransformHierarchy`, `WorldId`, `_Transform` |
 | `engine-core::util` | [engine-core/util/index.md](engine-core/util/index.md) | 828 | `Avail`, `BackendKind`, `BitmapTaskLayout`, `Config`, `Container`, `Cpu`, `DispatchTiming`, `MempolicyGuard`, `NumaNode`, `NumaTopology`, `Placed`, `Pool`, `PoolConfig`, `Scope`, +6 more |

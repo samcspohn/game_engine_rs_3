@@ -87,4 +87,4 @@
 - engine-render doesn't build on Windows, because `debug_input` uses Unix
   sockets
 - world: a boundary's destroys are still checked, collected and unlinked on
-  one thread, part of the fountain's 1.5 ms boundary at 1M a second
+  one thread, part of the fountain's 1.1 ms boundary at 1M a second

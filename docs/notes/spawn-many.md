@@ -34,6 +34,11 @@ lock, because `Clone` and `from_id` lock the asset registry per renderer.
 ## Destroys
 
 Every destroy queued at a boundary is removed together, not only a batch's.
+A destroy goes to the world's own `to_destroy` queue as an entity and its
+generation. Spawns, copies, edits and `mutate`s share `to_spawn` and run in
+the order they were queued, because a `mutate` or an edit depends on what was
+queued before it. Both queues keep their size from the last frame, so
+33k destroys don't regrow one.
 
 - **One thread** checks that each is still the entity it was queued for,
   collects its subtree, and unlinks it from its parent's child list.
