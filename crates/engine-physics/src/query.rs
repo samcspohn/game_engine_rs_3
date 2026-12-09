@@ -88,10 +88,10 @@ pub fn body(world: &World, entity: Entity) -> Option<BodyState> {
     })
 }
 
-/// Leaves a changed or removed body out of queries until a snapshot made after the change.
-pub(crate) fn forget(world: WorldId, key: u32) {
+/// Leaves changed or removed bodies out of queries until a snapshot made after the change.
+pub(crate) fn forget(world: WorldId, keys: &[u32]) {
     if let Some(p) = WORLDS.read().get(world as usize) {
-        p.forget(key);
+        keys.iter().for_each(|&k| p.forget(k));
     }
 }
 

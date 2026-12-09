@@ -88,7 +88,14 @@ pub trait Component: Export {
     /// Called once before each physics step, with the step as `dt`, in a world with physics.
     /// Physics queries here read the state the step starts from, and pushes act in that step.
     fn physics_update(&mut self, _dt: f32, _transform: &Transform, _world: &World) {}
+
+    /// Runs at the frame boundary with every slot this type was added to or removed from since.
+    /// Once a batch, so a type that reacts to many entities can do it in one pass.
+    const ON_CHANGE: Option<OnChange> = None;
 }
+
+/// See [`Component::ON_CHANGE`].
+pub type OnChange = fn(&mut World, &[u32]);
 
 // ---------------------------------------------------------------------------
 // ComponentStorage<T>
@@ -180,6 +187,40 @@ where
         *start = (*start).min(idx);
 
         t_idx
+    }
+
+    /// Gives slot `ids[k]` the component `make(k)` where it is `Some`, on the pool's threads.
+    /// Note: the slots must be new, so none holds a `T` yet.
+    fn write_many(
+        &mut self,
+        ids: &[u32],
+        h: &TransformHierarchy,
+        init: bool,
+        make: &(dyn Fn(usize) -> Option<T> + Sync),
+    ) {
+        let (Some(&low), Some(&top)) = (ids.iter().min(), ids.iter().max()) else {
+            return;
+        };
+        self.grow(top as usize);
+        let extent = self.extent.get_mut();
+        *extent = (*extent).max(top as usize + 1);
+        let start = self.start.get_mut();
+        *start = (*start).min(low as usize);
+        let data = SendPtr(self.data.as_mut_ptr());
+        let active = &self.active;
+        parallel::global::parallel_for_per(0..ids.len(), ITEMS_PER_THREAD, |r| {
+            let _ = &data;
+            for k in r {
+                let Some(mut c) = make(k) else { continue };
+                let idx = ids[k] as usize;
+                if init {
+                    c.init(&h.get_transform_unchecked(idx as u32));
+                }
+                // SAFETY: grown past `top`, and each slot is one thread's.
+                unsafe { data.0.add(idx).write(MaybeUninit::new(Mutex::new(c))) };
+                active[idx >> 5].fetch_or(1 << (idx & 31), Ordering::Relaxed);
+            }
+        });
     }
 
     #[inline]
@@ -476,15 +517,36 @@ impl<T: Component + Clone + Send + Sync + 'static> ComponentStorageTrait for Com
         src_idx: u32,
         dst_idx: u32,
         t: &Transform,
+        simulating: bool,
     ) -> bool {
         let other = other.as_any().downcast_ref::<ComponentStorage<T>>();
         let Some(other_mutex) = other.and_then(|o| o.get(src_idx)) else {
             return false;
         };
         let mut new_component = other_mutex.lock().clone();
-        new_component.init(t);
+        if simulating || T::INIT_IN_EDIT {
+            new_component.init(t);
+        }
         self.set(dst_idx, new_component);
         true
+    }
+    fn clone_many(
+        &mut self,
+        from: &[u32],
+        to: &[u32],
+        skip_root: bool,
+        h: &TransformHierarchy,
+        simulating: bool,
+    ) {
+        let take = |(j, &f): (usize, &u32)| (j > 0 || !skip_root).then(|| self.get(f)).flatten();
+        let vals: Vec<Option<T>> = (from.iter().enumerate())
+            .map(|f| take(f).map(|m| m.lock().clone()))
+            .collect();
+        let init = simulating || T::INIT_IN_EDIT;
+        self.write_many(to, h, init, &|q| vals[q % from.len()].clone());
+    }
+    fn on_change(&self) -> Option<OnChange> {
+        T::ON_CHANGE
     }
 }
 
@@ -529,7 +591,19 @@ trait ComponentStorageTrait {
         src_idx: u32,
         dst_idx: u32,
         t: &Transform,
+        simulating: bool,
     ) -> bool;
+    /// Gives `to[q]` a clone of `from[q % from.len()]`'s component, if it has one.
+    /// With `skip_root`, each copy of `from[0]` gets none.
+    fn clone_many(
+        &mut self,
+        from: &[u32],
+        to: &[u32],
+        skip_root: bool,
+        h: &TransformHierarchy,
+        simulating: bool,
+    );
+    fn on_change(&self) -> Option<OnChange>;
 }
 
 // ---------------------------------------------------------------------------
@@ -565,6 +639,8 @@ pub struct ComponentRegistry {
     /// entity's removal visits what it has and not every type there is.
     has: Vec<u64>,
     words: usize,
+    /// By storage, the slots changed since the last boundary, kept only for a type with `ON_CHANGE`.
+    changed: Vec<Vec<u32>>,
 }
 
 impl ComponentRegistry {
@@ -574,6 +650,7 @@ impl ComponentRegistry {
             by_type: ByType::default(),
             has: Vec::new(),
             words: 1,
+            changed: Vec::new(),
         }
     }
 
@@ -586,54 +663,123 @@ impl ComponentRegistry {
         init: bool,
         make: &(dyn Fn(usize) -> T + Sync),
     ) {
-        let (Some(&low), Some(&top)) = (ids.iter().min(), ids.iter().max()) else {
+        let (i, storage) = self.register::<T>(T::HAS_UPDATE);
+        storage.write_many(ids, h, init, &|k| Some(make(k)));
+        let (word, bit) = (i / 64, 1u64 << (i % 64));
+        self.each_has(ids, &|_, has| has[word] |= bit);
+        self.note(i, ids.iter().copied());
+    }
+
+    /// Gives `to[q]` a clone of every component `from[q % from.len()]` has, on the pool's threads.
+    /// Note: copies of `from[0]` get none of the types in `skip`, which the caller fills.
+    pub(crate) fn clone_many(
+        &mut self,
+        from: &[u32],
+        to: &[u32],
+        skip: &[TypeId],
+        h: &TransformHierarchy,
+        simulating: bool,
+    ) {
+        let (s, words) = (from.len(), self.words);
+        let mut tmpl = vec![0u64; s * words];
+        for (j, &f) in from.iter().enumerate() {
+            if let Some(w) = self.has.get(f as usize * words..(f as usize + 1) * words) {
+                tmpl[j * words..(j + 1) * words].copy_from_slice(w);
+            }
+        }
+        let present = (tmpl.chunks(words)).fold(vec![0u64; words], |mut p, w| {
+            p.iter_mut().zip(w).for_each(|(p, w)| *p |= w);
+            p
+        });
+        self.each_has(to, &|q, has| {
+            has.copy_from_slice(&tmpl[q % s * words..][..words])
+        });
+        let skipped: Vec<usize> = skip
+            .iter()
+            .filter_map(|t| self.by_type.get(t).copied())
+            .collect();
+        for (w, mut bits) in present.into_iter().enumerate() {
+            while bits != 0 {
+                let i = w * 64 + bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                let skip_root = skipped.contains(&i);
+                self.storages[i].clone_many(from, to, skip_root, h, simulating);
+                let bit = 1u64 << (i % 64);
+                let got =
+                    |q: &usize| tmpl[q % s * words + w] & bit != 0 && (q % s > 0 || !skip_root);
+                self.note(i, (0..to.len()).filter(got).map(|q| to[q]));
+            }
+        }
+    }
+
+    /// Runs `f` on the has words of slot `ids[k]` with k, on the pool's threads.
+    fn each_has(&mut self, ids: &[u32], f: &(dyn Fn(usize, &mut [u64]) + Sync)) {
+        let Some(&top) = ids.iter().max() else {
             return;
         };
-        let (i, _) = self.register::<T>(T::HAS_UPDATE);
         let words = self.words;
         if self.has.len() < (top as usize + 1) * words {
             self.has.resize((top as usize + 1) * words, 0);
         }
         let has = SendPtr(self.has.as_mut_ptr());
-        let storage: &mut ComponentStorage<T> = self.storages[i]
-            .as_any_mut()
-            .downcast_mut()
-            .expect("a storage holds the type it is keyed by");
-        storage.grow(top as usize);
-        let extent = storage.extent.get_mut();
-        *extent = (*extent).max(top as usize + 1);
-        let start = storage.start.get_mut();
-        *start = (*start).min(low as usize);
-        let data = SendPtr(storage.data.as_mut_ptr());
-        let active = &storage.active;
-        let (word, bit) = (i / 64, 1u64 << (i % 64));
         parallel::global::parallel_for_per(0..ids.len(), ITEMS_PER_THREAD, |r| {
-            let _ = (&data, &has);
+            let _ = &has;
             for k in r {
-                let idx = ids[k] as usize;
-                let mut c = make(k);
-                if init {
-                    c.init(&h.get_transform_unchecked(idx as u32));
-                }
-                // SAFETY: both arrays were grown past `top`, and each slot is one thread's.
-                unsafe {
-                    data.0.add(idx).write(MaybeUninit::new(Mutex::new(c)));
-                    *has.0.add(idx * words + word) |= bit;
-                }
-                active[idx >> 5].fetch_or(1 << (idx & 31), Ordering::Relaxed);
+                // SAFETY: grown past `top`, and each slot's words are one thread's.
+                let at = unsafe { has.0.add(ids[k] as usize * words) };
+                f(k, unsafe { std::slice::from_raw_parts_mut(at, words) });
             }
         });
+    }
+
+    /// Keeps `ids` for storage `i`'s `ON_CHANGE`, if its type has one.
+    fn note(&mut self, i: usize, ids: impl Iterator<Item = u32>) {
+        if self.storages[i].on_change().is_some() {
+            self.changed[i].extend(ids);
+        }
+    }
+
+    /// Each `ON_CHANGE` with the slots its type changed on since the last call.
+    pub(crate) fn take_changed(&mut self) -> Vec<(OnChange, Vec<u32>)> {
+        let hooks = self.storages.iter().map(|s| s.on_change());
+        (hooks.zip(&mut self.changed))
+            .filter_map(|(f, ids)| Some((f?, std::mem::take(ids))).filter(|c| !c.1.is_empty()))
+            .collect()
     }
 
     /// Deinits and drops every component on the slots of `ids`, on the pool's threads.
     /// Note: only the storages one of `ids` has a component in are visited.
     pub(crate) fn remove_many(&mut self, ids: &[u32], h: &TransformHierarchy) {
-        let mut present = vec![0u64; self.words];
+        let words = self.words;
+        let mut present = vec![0u64; words];
         for &idx in ids {
-            let at = idx as usize * self.words;
-            if let Some(words) = self.has.get_mut(at..at + self.words) {
-                present.iter_mut().zip(&*words).for_each(|(p, w)| *p |= w);
-                words.fill(0);
+            let at = idx as usize * words;
+            if let Some(has) = self.has.get(at..at + words) {
+                present.iter_mut().zip(has).for_each(|(p, w)| *p |= w);
+            }
+        }
+        for (w, mut bits) in present.iter().copied().enumerate() {
+            while bits != 0 {
+                let (i, bit) = (
+                    w * 64 + bits.trailing_zeros() as usize,
+                    bits & bits.wrapping_neg(),
+                );
+                bits &= bits - 1;
+                if self.storages[i].on_change().is_none() {
+                    continue;
+                }
+                let has = &self.has;
+                let got = |idx: &u32| {
+                    has.get(*idx as usize * words + w)
+                        .is_some_and(|h| h & bit != 0)
+                };
+                self.changed[i].extend(ids.iter().copied().filter(got));
+            }
+        }
+        for &idx in ids {
+            let at = idx as usize * words;
+            if let Some(has) = self.has.get_mut(at..at + words) {
+                has.fill(0);
             }
         }
         for (w, mut bits) in present.into_iter().enumerate() {
@@ -662,6 +808,7 @@ impl ComponentRegistry {
     fn push(&mut self, storage: Box<dyn ComponentStorageTrait + Send + Sync>, ty: TypeId) -> usize {
         let i = self.storages.len();
         self.storages.push(storage);
+        self.changed.push(Vec::new());
         self.by_type.insert(ty, i);
         if i == self.words * 64 {
             self.widen();
@@ -681,6 +828,7 @@ impl ComponentRegistry {
 
     /// Slot `idx` has a component in storage `i` now, or no longer does.
     fn mark(&mut self, idx: u32, i: usize, on: bool) {
+        self.note(i, std::iter::once(idx));
         let at = idx as usize * self.words + i / 64;
         if at >= self.has.len() {
             if !on {
@@ -733,8 +881,9 @@ impl ComponentRegistry {
 
     /// Deinit every component on slot `idx`, then drop them all.
     pub(crate) fn remove_all(&mut self, idx: u32, t: &Transform) {
-        for i in self.present(idx) {
+        for i in self.present(idx).collect::<Vec<_>>() {
             self.storages[i].deinit(idx, t);
+            self.note(i, std::iter::once(idx));
         }
         let at = idx as usize * self.words;
         let Some(words) = self.has.get_mut(at..at + self.words) else {
@@ -1088,7 +1237,7 @@ mod tests {
     /// ADR-0011 §6: crossing worlds is copy-and-delete, so the source keeps
     /// its subtree and the copy is a new identity in the destination.
     #[test]
-    fn duplicate_copies_a_subtree_into_another_world() {
+    fn copy_from_copies_a_subtree_into_another_world() {
         init_pool_once();
         let _g = test_lock();
         let (src, dst, _) = two_worlds();
@@ -1101,7 +1250,7 @@ mod tests {
 
         let landed = std::sync::Arc::new(AtomicUsize::new(0));
         let l = landed.clone();
-        dst.duplicate(src.entity(top), move |e| {
+        dst.copy_from(src.entity(top), Entity::new(ROOT), move |e| {
             l.store(e.id().id as usize, O::Relaxed);
         });
         unsafe { worlds::apply_pending(&[dst.clone()]) };
@@ -1117,6 +1266,122 @@ mod tests {
             src.get_component::<Watcher>(child).is_some(),
             "and the source is untouched"
         );
+    }
+
+    /// A copy in the same world takes the subtree, its components and a suffixed name.
+    #[test]
+    fn duplicate_copies_a_subtree_within_its_world() {
+        init_pool_once();
+        let _g = test_lock();
+        let w = worlds::new_world();
+        let named = |n: &str, parent| _Transform {
+            name: n.into(),
+            parent,
+            .._Transform::default()
+        };
+        let top = edit(&w).new_entity(named("ship", None));
+        let gun = edit(&w).new_entity(named("gun", Some(top.id)));
+        edit(&w).add_component(gun, Probe { id: 7 });
+
+        let landed = std::sync::Arc::new(AtomicUsize::new(0));
+        let l = landed.clone();
+        w.duplicate(top, Entity::new(ROOT), move |e| {
+            l.store(e.id().id as usize, O::Relaxed);
+        });
+        unsafe { worlds::apply_pending(&[w.clone()]) };
+
+        let copy = w.entity(Entity::new(landed.load(O::Relaxed) as u32));
+        assert_eq!(copy.transform().lock().get_name().to_string(), "ship1");
+        let gun_copy = copy.get("gun").expect("the child came too");
+        assert_ne!(gun_copy.id(), gun);
+        assert!(gun_copy.get_component(|p: &mut Probe| assert_eq!(p.id, 7)));
+        assert_eq!(w.hierarchy().children(ROOT).count(), 2);
+    }
+
+    /// Each copy of a batch takes its own name, transform and override, and keeps the rest.
+    #[test]
+    fn duplicate_many_overrides_each_copy_s_root() {
+        init_pool_once();
+        let _g = test_lock();
+        let w = worlds::new_world();
+        let top = edit(&w).new_entity(_Transform::default());
+        let kid = edit(&w).new_entity(_Transform {
+            parent: Some(top.id),
+            .._Transform::default()
+        });
+        edit(&w).add_component(top, Probe { id: 1 });
+        edit(&w).add_component(kid, Probe { id: 2 });
+        let under = edit(&w).new_entity(_Transform::default());
+
+        let at = |k: usize| glam::Vec3::Y * k as f32;
+        w.duplicate_many(top, 500)
+            .with_parent(under)
+            .with_name(|k| format!("c{k}"))
+            .with_transform(move |k| _Transform {
+                position: at(k),
+                .._Transform::default()
+            })
+            .with(|k| Probe { id: 100 + k as u32 })
+            .build();
+        unsafe { worlds::apply_pending(&[w.clone()]) };
+
+        let copies: Vec<u32> = w.hierarchy().children(under.id).collect();
+        assert_eq!(copies.len(), 500);
+        for (k, &idx) in copies.iter().enumerate() {
+            let e = w.entity(Entity::new(idx));
+            assert_eq!(e.transform().lock().get_name().to_string(), format!("c{k}"));
+            assert_eq!(e.transform().lock().get_position(), at(k));
+            assert!(e.get_component(|p: &mut Probe| assert_eq!(p.id, 100 + k as u32)));
+            let kids: Vec<u32> = w.hierarchy().children(idx).collect();
+            assert_eq!(kids.len(), 1);
+            let kid = w.entity(Entity::new(kids[0]));
+            assert!(kid.get_component(|p: &mut Probe| assert_eq!(p.id, 2)));
+        }
+    }
+
+    static CHANGES: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+
+    #[derive(Clone)]
+    struct Hooked;
+    impl Export for Hooked {}
+    impl Component for Hooked {
+        const ON_CHANGE: Option<OnChange> = Some(|_, ids| CHANGES.lock().unwrap().push(ids.len()));
+    }
+
+    /// `ON_CHANGE` runs once a batch, with each slot the type was added to or removed from.
+    #[test]
+    fn on_change_runs_once_a_batch() {
+        init_pool_once();
+        let _g = test_lock();
+        CHANGES.lock().unwrap().clear();
+        let w = worlds::new_world();
+        w.spawn_many(300).with(|_| Hooked).build();
+        w.spawn_many(5).build();
+        unsafe { worlds::apply_pending(&[w.clone()]) };
+        assert_eq!(*CHANGES.lock().unwrap(), [300]);
+        let kids: Vec<u32> = w.hierarchy().children(ROOT).collect();
+        for &idx in &kids[290..] {
+            w.destroy(Entity::new(idx));
+        }
+        unsafe { worlds::apply_pending(&[w.clone()]) };
+        assert_eq!(
+            *CHANGES.lock().unwrap(),
+            [300, 10],
+            "only the slots that had one"
+        );
+    }
+
+    /// A copy of an entity destroyed at the same boundary is skipped.
+    #[test]
+    fn a_duplicate_of_a_destroyed_entity_is_skipped() {
+        init_pool_once();
+        let _g = test_lock();
+        let w = worlds::new_world();
+        let e = edit(&w).new_entity(_Transform::default());
+        w.duplicate_many(e, 10).build();
+        w.destroy(e);
+        unsafe { worlds::apply_pending(&[w.clone()]) };
+        assert_eq!(w.hierarchy().children(ROOT).count(), 0);
     }
 
     /// A component whose `init` is play-time only. The engine's

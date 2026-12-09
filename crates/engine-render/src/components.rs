@@ -9,9 +9,11 @@ use std::path::Path;
 use parking_lot::Mutex;
 
 use engine_core::asset::{self, MeshId};
+use engine_core::component::OnChange;
 use engine_core::material::{self, MaterialId};
 use engine_core::reflect::Export;
-use engine_core::{Component, Transform, WorldId};
+use engine_core::util::parallel::global::parallel_map;
+use engine_core::{Component, Entity, Transform, World, WorldId};
 
 use crate::gpu_renderers::{MATERIAL_INHERIT, NO_RENDERER};
 
@@ -32,10 +34,10 @@ use crate::gpu_renderers::{MATERIAL_INHERIT, NO_RENDERER};
 /// [`set_material`](Self::set_material) override it with an explicit
 /// [`MaterialId`]; swapping back to [`None`] restores inheritance.
 ///
-/// At [`Component::init`] time — once the entity (hence its `transform_id`)
-/// exists — the component pushes `(world, transform_id, mesh_id,
-/// material_word)` onto the record queue the renderer drains and scatters
-/// into the `GPURenderers` buffer each frame; `set_material` on a live entity
+/// Each slot it is added to or removed from gets a `(transform_id, mesh_id,
+/// material_word)` record at the frame boundary, from what the slot holds then
+/// ([`Component::ON_CHANGE`]). The renderer drains them and scatters them into
+/// the `GPURenderers` buffer each frame. `set_material` on a live entity
 /// pushes a fresh record over the same slot.
 ///
 /// # Reflection
@@ -169,82 +171,65 @@ impl MeshRenderer {
         self.material.map_or(MATERIAL_INHERIT, |m| m.0)
     }
 
-    /// Queue this renderer's current record. Every write goes through here,
-    /// so there is one place that decides what the GPU is told.
-    fn publish(&self, transform: &Transform) {
-        push_spawn(
-            transform.world(),
-            transform.get_idx(),
-            self.mesh_id.0,
-            self.material_word(),
-        );
+    /// What the GPU is told about slot `idx` while this renderer is on it.
+    fn record(&self, idx: u32) -> [u32; 3] {
+        [idx, self.mesh_id.0, self.material_word()]
     }
+
+    /// Queue this renderer's current record, for a change made on a live entity.
+    fn publish(&self, transform: &Transform) {
+        let idx = transform.get_idx();
+        push_records(transform.world(), [self.record(idx)]);
+    }
+}
+
+/// Rewrites each changed slot's record from the renderer it holds now.
+/// A slot without one gets [`NO_RENDERER`], which the cull kernel skips, or a deleted entity would keep drawing.
+fn changed(world: &mut World, ids: &[u32]) {
+    let w = &*world;
+    let gone = |idx: u32| [idx, NO_RENDERER, MATERIAL_INHERIT];
+    let record = |k: usize| {
+        let r = w.get_component::<MeshRenderer>(Entity::new(ids[k]));
+        r.map_or(gone(ids[k]), |r| r.lock().record(ids[k]))
+    };
+    push_records(world.id(), parallel_map(ids.len(), 1024, record));
 }
 
 impl Component for MeshRenderer {
     // Pure data — no per-frame `update`. The renderer pulls its state via the
     // GPURenderers buffer, not a component hook.
     const HAS_UPDATE: bool = false;
-
-    fn init(&mut self, transform: &Transform) {
-        self.publish(transform);
-    }
-
-    /// The GPU reads `GPURenderers`, not this component, so a deleted entity
-    /// keeps drawing at its dead slot unless the sentinel is scattered over
-    /// it. The cull kernel already skips [`NO_RENDERER`] — no new GPU code.
-    fn deinit(&mut self, transform: &Transform) {
-        push_spawn(
-            transform.world(),
-            transform.get_idx(),
-            NO_RENDERER,
-            self.material_word(),
-        );
-    }
+    const ON_CHANGE: Option<OnChange> = Some(changed);
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Spawn queue
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// The queue is static so `init` can reach it without `RenderContext`.
-/// Note: a slot's records stay in one shard, so its destroy and its next spawn keep their order.
-static SPAWN_QUEUE: [Shard; SHARDS] = [const { Shard(Mutex::new(Vec::new())) }; SHARDS];
-const SHARDS: usize = 64;
+/// By world, the records the renderer has yet to scatter, oldest first.
+/// Note: static so a setter can reach it without `RenderContext`.
+static RECORDS: Mutex<Vec<(WorldId, Vec<[u32; 3]>)>> = Mutex::new(Vec::new());
 
-#[repr(align(128))]
-struct Shard(Mutex<Vec<(WorldId, [u32; 3])>>);
-
-fn push_spawn(world: WorldId, transform_id: u32, mesh_id: u32, material_word: u32) {
-    let shard = &SPAWN_QUEUE[(transform_id as usize >> 6) % SHARDS];
-    shard
-        .0
-        .lock()
-        .push((world, [transform_id, mesh_id, material_word]));
+fn push_records(world: WorldId, records: impl IntoIterator<Item = [u32; 3]>) {
+    let mut all = RECORDS.lock();
+    match all.iter_mut().find(|(w, _)| *w == world) {
+        Some((_, queued)) => queued.extend(records),
+        None => all.push((world, records.into_iter().collect())),
+    }
 }
 
 /// An undrawn world's records are left queued until a camera shows it.
 pub(crate) fn take_spawns(world: WorldId) -> Vec<[u32; 3]> {
-    let mut out = Vec::new();
-    for shard in &SPAWN_QUEUE {
-        shard.0.lock().retain(|&(w, r)| {
-            w != world || {
-                out.push(r);
-                false
-            }
-        });
-    }
-    out
+    let mut all = RECORDS.lock();
+    let at = all.iter().position(|(w, _)| *w == world);
+    at.map_or_else(Vec::new, |i| all.swap_remove(i).1)
 }
 
 /// Dead-world records are dropped to avoid a reused world id.
 pub(crate) fn forget_dead_worlds(live: &[engine_core::WorldHandle]) {
-    for shard in &SPAWN_QUEUE {
-        shard
-            .0
-            .lock()
-            .retain(|(id, _)| live.iter().any(|w| w.id() == *id));
-    }
+    RECORDS
+        .lock()
+        .retain(|(id, _)| live.iter().any(|w| w.id() == *id));
 }
 
 #[cfg(test)]
@@ -252,7 +237,7 @@ mod tests {
     use super::*;
     use engine_core::asset::MeshSlot;
 
-    /// `SPAWN_QUEUE` is process-global and several tests use world 0, so two
+    /// `RECORDS` is process-global and several tests use world 0, so two
     /// tests asserting on their own records would steal each other's.
     /// Hold this for the whole of any test that pushes or drains.
     static QUEUE: Mutex<()> = Mutex::new(());
@@ -271,9 +256,8 @@ mod tests {
         let _q = QUEUE.lock();
         // Drain any prior state, then push a known batch and drain it.
         let _ = take_spawns(0);
-        push_spawn(0, 5, 7, MATERIAL_INHERIT);
-        push_spawn(0, 9, 2, 3);
-        push_spawn(1, 5, 4, 4);
+        push_records(0, [[5, 7, MATERIAL_INHERIT], [9, 2, 3]]);
+        push_records(1, [[5, 4, 4]]);
         let drained = take_spawns(0);
         assert!(drained.contains(&[5, 7, MATERIAL_INHERIT]));
         assert!(drained.contains(&[9, 2, 3]));
@@ -321,8 +305,7 @@ mod tests {
     }
 
     /// Deleting an entity used to leave its mesh drawing at a dead slot.
-    /// `remove_entity` calls `deinit` while the component is still there,
-    /// which is the only moment it can say so.
+    /// The boundary after the removal writes the sentinel over it.
     #[test]
     fn removal_scatters_the_sentinel() {
         let _q = QUEUE.lock();
@@ -339,7 +322,35 @@ mod tests {
         let _ = take_spawns(h.id());
 
         world.remove_entity(top);
+        // Note: the boundary places a simulating world's arrays on the pool.
+        use engine_core::util::parallel::{BackendKind, global};
+        let _ = global::init(BackendKind::MyPool, 4);
+        unsafe { engine_core::worlds::apply_pending(&[h.clone()]) };
         assert!(take_spawns(h.id()).contains(&[child.id, NO_RENDERER, MATERIAL_INHERIT]));
+    }
+
+    /// A slot destroyed and respawned at one boundary ends on its new renderer's record.
+    #[test]
+    fn a_reused_slot_ends_on_its_new_renderer() {
+        let _q = QUEUE.lock();
+        use engine_core::transform::_Transform;
+        use engine_core::util::parallel::{BackendKind, global};
+        let _ = global::init(BackendKind::MyPool, 4);
+        let h = engine_core::new_world();
+        // No frame is running in a test, so `&mut` is sound.
+        let world = unsafe { h.get_mut() };
+        let e = world.new_entity(_Transform::default());
+        world.add_component(e, MeshRenderer::new("components_test_unique_i.mesh"));
+        let next = MeshRenderer::new("components_test_unique_j.mesh");
+        let mesh = next.mesh_id();
+        unsafe { engine_core::worlds::apply_pending(&[h.clone()]) };
+        let _ = take_spawns(h.id());
+
+        h.destroy(e);
+        h.spawn_many(1).with(MeshRenderer::many(mesh, 1)).build();
+        unsafe { engine_core::worlds::apply_pending(&[h.clone()]) };
+        let last = take_spawns(h.id()).into_iter().rfind(|r| r[0] == e.id);
+        assert_eq!(last, Some([e.id, mesh.0, MATERIAL_INHERIT]));
     }
 
     /// A renderer in a non-simulating world still reaches the GPU: edit mode
@@ -358,6 +369,7 @@ mod tests {
         let r = MeshRenderer::new("components_test_unique_h.mesh");
         let mesh = r.mesh_id().0;
         doc.add_component(e, r);
+        unsafe { engine_core::worlds::apply_pending(&[h.clone()]) };
         assert!(take_spawns(h.id()).contains(&[e.id, mesh, MATERIAL_INHERIT]));
     }
 

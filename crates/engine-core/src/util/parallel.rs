@@ -480,6 +480,30 @@ pub mod global {
         )
     }
 
+    /// `f(k)` for each k below `n`, in order, on one thread per `per_thread` items.
+    pub fn parallel_map<T: Send>(
+        n: usize,
+        per_thread: usize,
+        f: impl Fn(usize) -> T + Sync + Send,
+    ) -> Vec<T> {
+        if n <= per_thread {
+            return (0..n).map(f).collect();
+        }
+        struct Out<T>(*mut std::mem::MaybeUninit<T>);
+        unsafe impl<T> Sync for Out<T> {}
+        unsafe impl<T> Send for Out<T> {}
+        let mut out = Vec::with_capacity(n);
+        let to = Out(out.spare_capacity_mut().as_mut_ptr());
+        parallel_for_per(0..n, per_thread, |r| {
+            let _ = &to;
+            // SAFETY: the capacity is `n`, and each k is one thread's.
+            r.for_each(|k| _ = unsafe { (*to.0.add(k)).write(f(k)) });
+        });
+        // SAFETY: every slot below `n` was written above.
+        unsafe { out.set_len(n) };
+        out
+    }
+
     /// Fire-and-forget background task on the global pool (see
     /// [`Pool::spawn_background`]). Panics if `init` was not called.
     #[inline]

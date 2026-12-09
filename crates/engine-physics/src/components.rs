@@ -3,8 +3,7 @@
 use std::sync::Arc;
 
 use engine_core::asset::{self, MeshSlot};
-use engine_core::transform::Transform;
-use engine_core::{Component, Entity, Export, MeshId, worlds};
+use engine_core::{Component, Export, MeshId};
 use glam::Vec3;
 
 use crate::backend::{Shape, ShapeDesc, TriMesh};
@@ -225,25 +224,13 @@ impl Collider for CapsuleCollider {
     }
 }
 
-/// Adding or removing a component rebuilds the entity's body at the next frame boundary.
-fn resync(t: &Transform) {
-    let e = Entity::new(t.get_idx());
-    if let Some(w) = worlds::world(t.world()) {
-        w.mutate(move |w| crate::system::sync(w, e));
-    }
-}
-
 macro_rules! physics_component {
     ($($t:ty),*) => {$(
         impl Component for $t {
             const HAS_UPDATE: bool = false;
             const INIT_IN_EDIT: bool = false;
-            fn init(&mut self, t: &Transform) {
-                resync(t);
-            }
-            fn deinit(&mut self, t: &Transform) {
-                resync(t);
-            }
+            /// Adding or removing one rebuilds the entity's body at the frame boundary.
+            const ON_CHANGE: Option<engine_core::component::OnChange> = Some(crate::system::resync);
         }
     )*};
 }

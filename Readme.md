@@ -96,8 +96,9 @@ is *a registry nobody sweeps* rather than a per-entity bit tested every frame.
   `duplicate` / `destroy` run in `worlds::apply_pending` between frames,
   because growing a hierarchy reallocates the SoA a running sweep is reading.
   That is what keeps the sweep lock-free on `&World`. Destroys run first, so
-  the same boundary's spawns reuse their slots, and `spawn_many` builds a
-  whole batch on the pool's threads ([spawn-many](docs/notes/spawn-many.md)).
+  the same boundary's spawns reuse their slots, and `spawn_many` and
+  `duplicate_many` build a whole batch on the pool's threads
+  ([spawn-many](docs/notes/spawn-many.md)).
 - **A registry knows what each entity has.** Every slot keeps a bitmask of
   the storages it has a component in, so removing or inspecting an entity
   visits its own components and not every type registered.

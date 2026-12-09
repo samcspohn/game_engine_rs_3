@@ -1,8 +1,9 @@
 #![allow(dead_code)]
 use std::{
     cell::SyncUnsafeCell,
+    collections::HashMap,
     ops::BitOr,
-    sync::atomic::{AtomicU32, AtomicUsize, Ordering},
+    sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
 };
 
 use glam::{Quat, Vec3};
@@ -843,19 +844,45 @@ impl TransformHierarchy {
         self.generations[idx as usize].fetch_add(1, Ordering::Relaxed);
     }
 
-    /// `n` new slots at the root, the k-th set from `make(k)`, on the pool's threads.
-    /// Note: they are linked in order as the root's last children.
+    /// `n` copies of `from`'s subtree, or `n` lone slots, as `parent`'s last children, on the pool's threads.
+    /// Copy k's root takes `root(k)`, which must have no parent, and its other nodes their source's.
+    /// Returns the new slots copy by copy, and the source slots in the order each copy holds them.
     pub(crate) fn create_many(
         &mut self,
+        parent: u32,
+        from: Option<u32>,
         n: usize,
-        make: &(dyn Fn(usize) -> _Transform + Sync),
-    ) -> Vec<u32> {
+        root: &(dyn Fn(usize) -> _Transform + Sync),
+    ) -> (Vec<u32>, Vec<u32>) {
+        let tmpl = from.map_or_else(Vec::new, |r| self.subtree(r));
         if n == 0 {
-            return Vec::new();
+            return (Vec::new(), tmpl);
         }
-        let mut ids = self.avail.take(n);
+        let local: HashMap<u32, u32> = (tmpl.iter().enumerate())
+            .map(|(j, &i)| (i, j as u32))
+            .collect();
+        let at = |i: u32| local.get(&i).copied().unwrap_or(NONE);
+        // Note: links are local indices here, and a root's links outside its subtree are NONE.
+        let shape: Vec<TransformMeta> = match from {
+            None => vec![TransformMeta::at(NONE, NONE, NONE)],
+            Some(_) => (tmpl.iter().map(|&i| self._meta(i)))
+                .map(|m| TransformMeta {
+                    parent: at(m.parent),
+                    first: at(m.first),
+                    last: at(m.last),
+                    prev: at(m.prev),
+                    next: at(m.next),
+                    name: m.name,
+                })
+                .collect(),
+        };
+        let src: Vec<_> = (tmpl.iter())
+            .map(|&i| (*self._position(i), *self._rotation(i), *self._scale(i)))
+            .collect();
+        let s = shape.len();
+        let mut ids = self.avail.take(n * s);
         let fresh = self.len();
-        let len = fresh + n - ids.len();
+        let len = fresh + n * s - ids.len();
         ids.extend(fresh as u32..len as u32);
         self.mutexes.resize_with(len, || Mutex::new(()));
         self.positions
@@ -873,35 +900,77 @@ impl TransformHierarchy {
             self.dirty.push();
             self.active.push(AtomicU32::new(0));
         }
-        let last = self._meta(ROOT).last;
+        let last = self._meta(parent).last;
+        let named = AtomicBool::new(false);
         let (h, list) = (&*self, &ids);
-        parallel::global::parallel_for_per(0..n, ITEMS_PER_THREAD, |r| {
-            for k in r {
-                let (idx, t) = (list[k], make(k));
-                assert!(
-                    t.parent.is_none() && t.name.is_none(),
-                    "spawn_many makes unnamed entities at the root"
-                );
+        parallel::global::parallel_for_per(0..n * s, ITEMS_PER_THREAD, |r| {
+            for q in r {
+                let (k, j, idx) = (q / s, q % s, list[q]);
+                let (m, base) = (&shape[j], k * s);
+                let to = |l: u32| {
+                    if l == NONE {
+                        NONE
+                    } else {
+                        list[base + l as usize]
+                    }
+                };
+                let (position, rotation, scale, name, meta) = match j {
+                    0 => {
+                        let t = root(k);
+                        assert!(t.parent.is_none(), "a batch's parent is its builder's");
+                        let prev = if k == 0 { last } else { list[base - s] };
+                        let next = if k + 1 < n { list[base + s] } else { NONE };
+                        let meta = TransformMeta {
+                            parent,
+                            prev,
+                            next,
+                            ..TransformMeta::at(NONE, NONE, NONE)
+                        };
+                        (t.position, t.rotation, t.scale, t.name, meta)
+                    }
+                    _ => {
+                        let (p, r, sc) = src[j];
+                        let meta = TransformMeta::at(to(m.parent), to(m.prev), to(m.next));
+                        (p, r, sc, m.name, meta)
+                    }
+                };
+                *h._meta(idx) = TransformMeta {
+                    first: to(m.first),
+                    last: to(m.last),
+                    name,
+                    ..meta
+                };
                 (*h._position(idx), *h._rotation(idx), *h._scale(idx)) =
-                    (t.position, t.rotation, t.scale);
-                let prev = if k == 0 { last } else { list[k - 1] };
-                *h._meta(idx) =
-                    TransformMeta::at(ROOT, prev, list.get(k + 1).copied().unwrap_or(NONE));
+                    (position, rotation, scale);
+                if !name.is_none() {
+                    named.store(true, Ordering::Relaxed);
+                }
+                if m.first != NONE {
+                    h.has_children[idx as usize >> 5].fetch_or(1 << (idx & 31), Ordering::Relaxed);
+                }
                 h.active[idx as usize >> 5].fetch_or(1 << (idx & 31), Ordering::Relaxed);
                 h.dirty.all(idx);
                 // Note: a fresh slot's parent on the GPU is already zero, which is the root.
-                if (idx as usize) < fresh {
+                if (idx as usize) < fresh || h._meta(idx).parent != ROOT {
                     h.parent_stream.record(idx);
                 }
             }
         });
+        // Note: claimed on this thread, because sibling names share one map.
+        if named.into_inner() {
+            let names = self.names.get_mut();
+            for &idx in &ids {
+                let m = self.metadata[idx as usize].get_mut();
+                m.name = names.claim(m.parent, m.name, idx);
+            }
+        }
         match last {
-            NONE => self._meta(ROOT).first = ids[0],
+            NONE => self._meta(parent).first = ids[0],
             p => self._meta(p).next = ids[0],
         }
-        self._meta(ROOT).last = ids[n - 1];
-        self.has_children[0].fetch_or(1, Ordering::Relaxed);
-        ids
+        self._meta(parent).last = ids[(n - 1) * s];
+        self.has_children[parent as usize >> 5].fetch_or(1 << (parent & 31), Ordering::Relaxed);
+        (ids, tmpl)
     }
 
     /// Removes every live slot of `tops` and everything below it, and returns the removed slots.

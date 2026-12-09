@@ -55,7 +55,7 @@ handle are where a naïve value model breaks". They break it in three ways:
    `MaterialRegistry::retain`/`release`, so the new material can be evicted
    while a renderer still points at it and the old one never falls out.
 3. **A plain write is invisible.** The GPU reads `GPURenderers`, not the
-   component. Only the setter's `push_spawn` reaches it.
+   component. Only the setter's `publish` reaches it.
 
 `mesh_id` had a getter but no setter at all; `MeshRenderer::set_mesh` was
 added for this, mirroring `set_material`.

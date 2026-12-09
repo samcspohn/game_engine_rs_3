@@ -88,3 +88,10 @@
   sockets
 - world: a boundary's destroys are still checked, collected and unlinked on
   one thread, part of the fountain's 1.1 ms boundary at 1M a second
+- render: a `MeshRenderer` never releases its mesh or material reference, so
+  the counts only grow and wrap after about 72 minutes at 1M spawns a second.
+  Fix it with mesh reclamation, releasing in `Drop` through a per-thread queue
+- world: names are claimed on one thread, one sibling-map insert each, and
+  the interner is one lock, so a named batch doesn't scale with the pool
+- world: a batch has one parent. Several would need its new children
+  gathered by parent, then each parent locked once to splice them in

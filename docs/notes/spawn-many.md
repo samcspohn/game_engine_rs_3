@@ -9,9 +9,10 @@ front, and each entity built on the pool's threads.
 ## `spawn_many`
 
 `World::spawn_many(n)` describes a batch, and `build` queues it as one change.
-`with_transform` and `with` take closures of the entity's place in the batch,
-from 0 to `n`, so each entity can differ. The fountain derives each
-projectile's aim from that place and a per-batch seed.
+`with_transform`, `with_name` and `with` take closures of the entity's place
+in the batch, from 0 to `n`, so each entity can differ. `with_parent` puts the
+whole batch under one entity, which is the root otherwise. The fountain
+derives each projectile's aim from that place and a per-batch seed.
 
 At the boundary:
 
@@ -26,9 +27,48 @@ At the boundary:
   batch's highest slot once. Each slot is then written on the pool, and its
   `init` runs there.
 
-A batch makes unnamed entities at the root, and a transform with a name or a
-parent panics. `init` runs on any pool thread, so it must not assume the main
-thread. `MeshRenderer::many(mesh, n)` takes all `n` mesh references in one
+A transform with a parent panics, because the batch's parent is
+`with_parent`'s. `init` runs on any pool thread, so it must not assume the
+main thread.
+
+Names are the one serial step. Sibling names share one map per hierarchy, so
+each named entity is one insert on the main thread, about 30–60 ns. An
+unnamed batch skips it. A closure such as `format!("bullet{i}")` also
+allocates and takes the interner's lock, so `with_name(move |_| base)` with a
+`Name` made once is cheaper, and suffixing makes each one unique.
+
+## Copies
+
+`World::duplicate_many(entity, n)` returns the same builder, and each of the
+`n` copies is the entity and its whole subtree. `duplicate(entity, parent,
+build)` is a batch of one that hands its copy to `build`. Both copy within
+one world. `copy_from` copies from another world, one entity at a time, and
+hands a same-world source to `duplicate`.
+
+- **Defaults.** A copy goes under its source's parent, with the source's
+  transform and name. `with_parent`, `with_transform` and `with_name` replace
+  those for each copy's root, and `with` replaces or adds a component on it.
+  The rest of the subtree is copied as it is.
+- **Transforms.** The subtree's links are read once as indices within it.
+  Copy k's node j takes slot `k * s + j` of the batch, so every copy is linked
+  on the pool at once, and only the copies' roots chain under the parent.
+- **Components.** Each slot's present bits are copied from its source node.
+  Then each storage the subtree uses clones its values on the pool, from one
+  clone of each source value taken first, so no storage is read while it is
+  written. `init` follows the same rule as everywhere, so a play-time `init`
+  doesn't run in a document.
+- **Gone sources.** The source and parent carry their generation when
+  queued, and the batch is skipped if either was destroyed before the
+  boundary.
+
+## Change hooks
+
+A type's `Component::ON_CHANGE` runs at the boundary with every slot it was
+added to or removed from since the last one, however the change happened.
+Fills, copies, destroys, `add_component` and `remove_component` collect the
+slots, and the next boundary hands each hook its list once. Physics uses it
+to rebuild a whole batch's bodies in one pass ([physics](physics.md)).
+ `MeshRenderer::many(mesh, n)` takes all `n` mesh references in one
 lock, because `Clone` and `from_id` lock the asset registry per renderer.
 
 ## Destroys
@@ -56,10 +96,17 @@ difference.
 
 ## Spawn records
 
-`MeshRenderer`'s `init` and `deinit` push GPU records from the pool now, so
-the queue is 64 shards instead of one mutex. A slot's records always land in
-the same shard. That keeps a destroyed slot's `NO_RENDERER` record ahead of
-the record of the next entity that spawns into it at the same boundary.
+`MeshRenderer` writes its GPU records from its `ON_CHANGE` hook, not from
+`init` and `deinit`. Each changed slot's record is read from what the slot
+holds at the boundary, on the pool, and the batch goes onto its world's queue
+under one lock. A slot destroyed and respawned at the same boundary gets one
+record, the new renderer's, so records no longer depend on the order threads
+pushed them. A setter on a live renderer still pushes its own record.
+
+Before this, `init` and `deinit` pushed one record each into 64 shards, and a
+slot's records had to stay in one shard to keep their order. A profile at 1M
+a second put that at 0.09% of the CPU samples, about 10 µs a frame, so the
+change is for correctness, not speed.
 
 ## Small batches
 

@@ -11,6 +11,7 @@
 //! run at the frame boundary, handing the new entity to a builder callback
 //! once it exists.
 
+use std::any::TypeId;
 use std::cell::SyncUnsafeCell;
 use std::collections::HashMap;
 use std::marker::PhantomData;
@@ -21,7 +22,7 @@ use parking_lot::Mutex;
 
 use crate::reflect::Export;
 use crate::transform::{
-    _Transform, Lookup, ROOT, Transform, TransformHierarchy, WorldId, compute::PerfCounter,
+    _Transform, Lookup, Name, ROOT, Transform, TransformHierarchy, WorldId, compute::PerfCounter,
 };
 use crate::util::{parallel, placement};
 use crate::worlds::WorldHandle;
@@ -34,9 +35,17 @@ type Build = Box<dyn FnOnce(EntityMut) + Send>;
 /// A change waiting for the frame boundary, other than a destroy.
 enum Pending {
     Spawn(_Transform, Build),
-    /// The source world is held rather than named: it has to outlive the
-    /// frame that queued the copy.
-    Duplicate(WorldHandle, Entity, Build),
+    /// A batch of one, whose copy is handed to the builder.
+    Duplicate(Batch, Build),
+    /// A subtree of another world, with its generation there, and the parent here with its own.
+    /// The source world is held rather than named, so it outlives the frame that queued the copy.
+    CopyFrom(
+        WorldHandle,
+        Entity,
+        Option<u32>,
+        (Entity, Option<u32>),
+        Build,
+    ),
     /// An entity that already exists, edited where `&World` is all a caller
     /// has — the inspector's Add Component.
     /// With the slot's generation when queued, so an edit or a destroy cannot
@@ -53,16 +62,35 @@ fn drain<T>(q: &Mutex<Vec<T>>) -> Vec<T> {
     std::mem::replace(&mut *q, Vec::with_capacity(len))
 }
 
-/// Entities queued by [`World::spawn_many`], built together at the boundary.
+/// Entities queued by [`World::spawn_many`] or [`World::duplicate_many`], built together at the boundary.
+/// The source and parent carry their generation when queued, so the batch is skipped if either is gone.
 struct Batch {
     n: usize,
-    transform: Box<dyn Fn(usize) -> _Transform + Send + Sync>,
+    source: Option<(Entity, Option<u32>)>,
+    parent: Option<(Entity, Option<u32>)>,
+    transform: Option<Box<dyn Fn(usize) -> _Transform + Send + Sync>>,
+    name: Option<Box<dyn Fn(usize) -> Name + Send + Sync>>,
     components: Vec<Box<dyn Fill>>,
+}
+
+impl Batch {
+    fn new(n: usize, source: Option<(Entity, Option<u32>)>) -> Self {
+        let (parent, transform, name, components) = (None, None, None, Vec::new());
+        Batch {
+            n,
+            source,
+            parent,
+            transform,
+            name,
+            components,
+        }
+    }
 }
 
 /// One component type a batch adds. A trait so one batch can hold several types.
 trait Fill: Send + Sync {
     fn fill(&self, world: &mut World, ids: &[u32]);
+    fn ty(&self) -> TypeId;
 }
 
 struct With<T, F>(F, PhantomData<fn() -> T>);
@@ -76,9 +104,13 @@ where
         let init = world.simulating || T::INIT_IN_EDIT;
         world.registry.fill(ids, &world.hierarchy, init, &self.0);
     }
+    fn ty(&self) -> TypeId {
+        TypeId::of::<T>()
+    }
 }
 
-/// A [`World::spawn_many`] being described. Nothing is queued until [`build`](Self::build).
+/// A [`World::spawn_many`] or [`World::duplicate_many`] being described.
+/// Nothing is queued until [`build`](Self::build). Each `with` applies to the root of a copy.
 #[must_use = "a batch spawns nothing until `build`"]
 pub struct SpawnMany<'w> {
     world: &'w World,
@@ -86,16 +118,32 @@ pub struct SpawnMany<'w> {
 }
 
 impl SpawnMany<'_> {
-    /// The k-th entity's transform, which must have no name and no parent.
+    /// Puts every entity under `parent`. Otherwise they go under the root, and copies under their source's parent.
+    pub fn with_parent(mut self, parent: Entity) -> Self {
+        self.batch.parent = Some((parent, self.world.generation(parent)));
+        self
+    }
+
+    /// The k-th entity's local transform, which must have no parent. Copies default to their source's.
     pub fn with_transform(
         mut self,
         make: impl Fn(usize) -> _Transform + Send + Sync + 'static,
     ) -> Self {
-        self.batch.transform = Box::new(make);
+        self.batch.transform = Some(Box::new(make));
         self
     }
 
-    /// Gives the k-th entity the component `make(k)`.
+    /// The k-th entity's name, suffixed if a sibling has it. Copies default to their source's.
+    /// Note: names are claimed on one thread, so an unnamed batch is faster.
+    pub fn with_name<N: Into<Name>>(
+        mut self,
+        make: impl Fn(usize) -> N + Send + Sync + 'static,
+    ) -> Self {
+        self.batch.name = Some(Box::new(move |k| make(k).into()));
+        self
+    }
+
+    /// Gives the k-th entity the component `make(k)`, in place of a copy's own.
     pub fn with<T>(mut self, make: impl Fn(usize) -> T + Send + Sync + 'static) -> Self
     where
         T: Component + Clone + Send + Sync + 'static,
@@ -209,28 +257,52 @@ impl World {
             .push(Pending::Spawn(t, Box::new(build)));
     }
 
-    /// Spawn `n` unnamed entities at the root, built at the boundary on the pool's threads.
+    /// Spawn `n` entities, built at the boundary on the pool's threads.
     /// Each closure of the batch gets the entity's place in it, from 0 to `n`.
     pub fn spawn_many(&self, n: usize) -> SpawnMany<'_> {
-        let transform = Box::new(|_| _Transform::default());
-        let batch = Batch {
-            n,
-            transform,
-            components: Vec::new(),
-        };
+        let batch = Batch::new(n, None);
         SpawnMany { world: self, batch }
     }
 
-    /// Copy `src` and everything under it into this world, at the root.
-    ///
-    /// A copy and not a move (ADR-0011 §6): the new subtree is a new identity,
-    /// and `src`'s world is untouched.
-    pub fn duplicate(&self, src: EntityView, build: impl FnOnce(EntityMut) + Send + 'static) {
-        self.to_spawn.lock().push(Pending::Duplicate(
-            src.world.handle(),
-            src.id,
-            Box::new(build),
-        ));
+    /// `n` copies of `entity` and its subtree, built at the boundary on the pool's threads.
+    /// Skipped if `entity` is gone by then.
+    pub fn duplicate_many(&self, entity: Entity, n: usize) -> SpawnMany<'_> {
+        let batch = Batch::new(n, Some((entity, self.generation(entity))));
+        SpawnMany { world: self, batch }
+    }
+
+    /// A copy of `entity` and its subtree under `parent`, handed to `build` once it exists.
+    /// Skipped if either is gone by the boundary.
+    pub fn duplicate(
+        &self,
+        entity: Entity,
+        parent: Entity,
+        build: impl FnOnce(EntityMut) + Send + 'static,
+    ) {
+        let mut b = Batch::new(1, Some((entity, self.generation(entity))));
+        b.parent = Some((parent, self.generation(parent)));
+        self.to_spawn
+            .lock()
+            .push(Pending::Duplicate(b, Box::new(build)));
+    }
+
+    /// Copy `src` and its subtree from any world to under `parent` here.
+    /// A copy and not a move (ADR-0011 §6), so `src`'s world is untouched.
+    pub fn copy_from(
+        &self,
+        src: EntityView,
+        parent: Entity,
+        build: impl FnOnce(EntityMut) + Send + 'static,
+    ) {
+        if std::ptr::eq(src.world, self) {
+            return self.duplicate(src.id, parent, build);
+        }
+        let (g, at) = (
+            src.world.generation(src.id),
+            (parent, self.generation(parent)),
+        );
+        let copy = Pending::CopyFrom(src.world.handle(), src.id, g, at, Box::new(build));
+        self.to_spawn.lock().push(copy);
     }
 
     /// Hand `entity` to `build` at the next frame boundary, so a caller
@@ -284,6 +356,9 @@ impl World {
     /// Run every queued change; `true` if there was any. A builder may queue
     /// more, which is why the caller loops.
     pub(crate) fn apply_pending(&mut self) -> bool {
+        for (on_change, ids) in self.registry.take_changed() {
+            on_change(self, &ids);
+        }
         let (doomed, queued) = (drain(&self.to_destroy), drain(&self.to_spawn));
         let any = !doomed.is_empty() || !queued.is_empty();
         // Note: destroys go first, so this boundary's spawns reuse their slots.
@@ -299,12 +374,20 @@ impl World {
         for op in queued {
             let (id, build) = match op {
                 Pending::Many(b) => {
-                    let ids = self.hierarchy.create_many(b.n, &*b.transform);
-                    b.components.iter().for_each(|c| c.fill(self, &ids));
+                    self.build_many(b);
                     continue;
                 }
                 Pending::Spawn(t, build) => (self.new_entity(t), build),
-                Pending::Duplicate(src, e, build) => (self.copy_subtree(&src, e.id, ROOT), build),
+                Pending::Duplicate(b, build) => match self.build_many(b).first() {
+                    Some(&id) => (Entity::new(id), build),
+                    None => continue,
+                },
+                Pending::CopyFrom(src, e, g, (p, pg), build)
+                    if src.is_current(e, g) && self.is_current(p, pg) =>
+                {
+                    (self.copy_subtree(&src, e.id, p.id), build)
+                }
+                Pending::CopyFrom(..) => continue,
                 Pending::Edit(e, g, build) if self.is_current(e, g) => (e, build),
                 Pending::Edit(..) => continue,
                 Pending::Then(f) => {
@@ -315,6 +398,42 @@ impl World {
             build(EntityMut { world: self, id });
         }
         any
+    }
+
+    /// Builds `b` and returns its slots copy by copy, or none if its source or parent is gone.
+    fn build_many(&mut self, b: Batch) -> Vec<u32> {
+        let from = match b.source {
+            Some((e, g)) if !self.is_current(e, g) => return Vec::new(),
+            s => s.map(|(e, _)| e.id),
+        };
+        let parent = match (b.parent, from) {
+            (Some((p, g)), _) if !self.is_current(p, g) => return Vec::new(),
+            (Some((p, _)), _) => p.id,
+            (None, Some(f)) => self.hierarchy.get_transform_(f).parent.unwrap_or(ROOT),
+            (None, None) => ROOT,
+        };
+        let base = from.map(|f| self.hierarchy.get_transform_(f));
+        let (transform, name) = (b.transform.as_deref(), b.name.as_deref());
+        let root = |k: usize| {
+            let t = match (transform, &base) {
+                (Some(make), _) => make(k),
+                (None, Some(t)) => _Transform { parent: None, ..*t },
+                (None, None) => _Transform::default(),
+            };
+            _Transform {
+                name: name.map_or(t.name, |make| make(k)),
+                ..t
+            }
+        };
+        let (ids, tmpl) = self.hierarchy.create_many(parent, from, b.n, &root);
+        if from.is_some() {
+            let skip: Vec<TypeId> = b.components.iter().map(|c| c.ty()).collect();
+            let (h, sim) = (&self.hierarchy, self.simulating);
+            self.registry.clone_many(&tmpl, &ids, &skip, h, sim);
+        }
+        let roots: Vec<u32> = ids.iter().step_by(tmpl.len().max(1)).copied().collect();
+        b.components.iter().for_each(|c| c.fill(self, &roots));
+        ids
     }
 
     // ── Direct edits: `&mut self`, so only the frame boundary ───────────
@@ -445,6 +564,7 @@ impl World {
 
     /// Clone every component from `src`'s slots onto the slots they map to.
     fn copy_components(&mut self, src: &World, map: &HashMap<u32, u32>) {
+        let sim = self.simulating;
         for (ty, &si) in &src.registry.by_type {
             let from = src.registry.storages[si].as_ref();
             let di = match self.registry.by_type.get(ty) {
@@ -453,7 +573,7 @@ impl World {
             };
             for (&s_idx, &d_idx) in map {
                 let t = self.hierarchy.get_transform_unchecked(d_idx);
-                if self.registry.storages[di].clone_from_other(from, s_idx, d_idx, &t) {
+                if self.registry.storages[di].clone_from_other(from, s_idx, d_idx, &t, sim) {
                     self.registry.mark(d_idx, di, true);
                 }
             }

@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use engine_core::asset::{self, MeshSlot};
 use engine_core::transform::{TransformHierarchy, WorldId};
 use engine_core::util::parallel::global;
-use engine_core::{Entity, MeshId, System, World, worlds};
+use engine_core::{Entity, MeshId, System, World};
 use glam::{Quat, Vec3};
 
 use crate::backend::{self, BodyDesc, BodyKind, PhysicsBackend, Pushed, ShapeDesc};
@@ -96,6 +96,8 @@ pub struct Physics {
     kinematic: BTreeSet<u32>,
     /// Bodies built without their `MeshCollider`'s mesh, which is still loading.
     loading: Vec<(u32, MeshId)>,
+    /// Keys to rebuild at the boundary, where a queued `sync` takes them.
+    dirty: Vec<u32>,
     pending: f32,
     /// The newest finished poses, and where each body was before them.
     to: Vec<(u32, Vec3, Quat)>,
@@ -199,6 +201,7 @@ impl Physics {
             going: BTreeSet::new(),
             kinematic: BTreeSet::new(),
             loading: Vec::new(),
+            dirty: Vec::new(),
             pending: 0.0,
             to: Vec::new(),
             from: Vec::new(),
@@ -344,36 +347,54 @@ impl Physics {
     }
 }
 
-/// Rebuilds `e`'s body from its current components, or removes it if it has none.
-pub(crate) fn sync(world: &mut World, e: Entity) {
-    if !world.simulating() {
+/// Queues the bodies of `ids` to be rebuilt from their components, once at this boundary's next pass.
+pub(crate) fn resync(world: &mut World, ids: &[u32]) {
+    let Some(b) = backend::selected().filter(|_| world.simulating()) else {
         return;
-    }
-    let (body, loading) = describe(world, e);
+    };
     if world.system_mut::<Physics>().is_none() {
-        let Some(b) = body.as_ref().and(backend::selected()) else {
-            return;
-        };
         world.add_system(Physics::new(b, world.id()));
     }
     let physics = world.system_mut::<Physics>().unwrap();
-    physics.kinematic.remove(&e.id);
-    physics.loading.retain(|l| l.0 != e.id);
-    physics.loading.extend(loading.map(|m| (e.id, m)));
-    match body {
-        Some(body) => {
-            if body.kind == BodyKind::Kinematic {
-                physics.kinematic.insert(e.id);
-            }
-            physics.changes.push(Change::Insert(e.id, body));
-        }
-        None => {
-            physics.changes.push(Change::Remove(e.id));
-            physics.gone.insert(e.id);
-        }
+    let idle = physics.dirty.is_empty();
+    physics.dirty.extend_from_slice(ids);
+    if idle {
+        world.mutate(sync);
     }
-    physics.forget(e.id);
-    query::forget(world.id(), e.id);
+}
+
+/// Rebuilds each queued body from its current components, or removes it if it has none.
+fn sync(world: &mut World) {
+    let Some(physics) = world.system_mut::<Physics>() else {
+        return;
+    };
+    let mut ids = std::mem::take(&mut physics.dirty);
+    ids.sort_unstable();
+    ids.dedup();
+    let w = &*world;
+    let found = global::parallel_map(ids.len(), 64, |k| describe(w, Entity::new(ids[k])));
+    let id = world.id();
+    let physics = world.system_mut::<Physics>().unwrap();
+    physics.loading.retain(|l| ids.binary_search(&l.0).is_err());
+    for (&e, found) in ids.iter().zip(found) {
+        let (body, loading) = found;
+        physics.kinematic.remove(&e);
+        physics.loading.extend(loading.map(|m| (e, m)));
+        match body {
+            Some(body) => {
+                if body.kind == BodyKind::Kinematic {
+                    physics.kinematic.insert(e);
+                }
+                physics.changes.push(Change::Insert(e, body));
+            }
+            None => {
+                physics.changes.push(Change::Remove(e));
+                physics.gone.insert(e);
+            }
+        }
+        physics.forget(e);
+    }
+    query::forget(id, &ids);
 }
 
 /// Also returns the mesh of a `MeshCollider` still loading, which the body is built without.
@@ -505,10 +526,10 @@ impl System for Physics {
             let done = |l: &mut (u32, MeshId)| reg.redirect_of(l.1) != MeshSlot::PLACEHOLDER;
             let loaded: Vec<_> = self.loading.extract_if(.., done).collect();
             drop(reg);
-            let handle = worlds::world(world.id()).expect("a stepping world is registered");
-            for (e, _) in loaded {
-                handle.mutate(move |w| sync(w, Entity::new(e)));
+            if self.dirty.is_empty() && !loaded.is_empty() {
+                world.mutate(sync);
             }
+            self.dirty.extend(loaded.into_iter().map(|(e, _)| e));
         }
         // Note: a job takes one step, so time owed past two is dropped rather than caught up.
         // Capping at one step dropped each frame's remainder, so 40 fps frames stepped 20 times a second.

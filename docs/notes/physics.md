@@ -40,18 +40,21 @@ from its active islands, so sleeping bodies cost nothing to write back.
 
 ## How bodies stay in step with components
 
-Every physics component's `init` and `deinit` queues one `sync(entity)` to
-the frame boundary. `sync` rebuilds that entity's body from whatever
-components it has *then*, or removes it if it has none. The change waits
-for the next physics job, which makes it before it steps. Attach, detach,
-destroy, duplicate and a slot reused in the same boundary all take that one
-path, and it is idempotent, so a box spawned with two components is built
-twice and comes out the same.
+Each physics component's `ON_CHANGE` hook gets every slot it was added to or
+removed from since the last boundary ([spawn-many](spawn-many.md)). The hook
+adds them to the `Physics` system's dirty list and queues one `sync` when the
+list was empty. `sync` sorts and deduplicates the list, describes each body
+from whatever components it has *then* on the pool, and records an insert,
+or a remove if it has none. The changes wait for the next physics job, which
+makes them before it steps. Attach, detach, destroy, a copy and a slot reused
+in the same boundary all take that one path. A box spawned with two
+components is built once, and 33k bodies from one batch are one `sync`. A
+`MeshCollider` whose mesh finishes loading goes back on the same list.
 
-The first `sync` that finds a body adds the `Physics` system, found again
+The first hook in a simulating world adds the `Physics` system, found again
 through `World::system_mut`. A world with no physics component never gets
-one. An edit-mode document never syncs at all, because `INIT_IN_EDIT` is
-false and `sync` skips a world that isn't simulating.
+one. An edit-mode document never syncs at all, because the hook skips a
+world that isn't simulating.
 
 Poses go in as the entity's global pose, with its global scale folded into
 the shape sizes. They come back as a local pose when the entity has a parent.
