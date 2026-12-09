@@ -58,11 +58,13 @@ the shape sizes. They come back as a local pose when the entity has a parent.
 
 ## Time
 
-The backend steps in a background task on the engine's pool, so a frame
-never waits for it. Each frame adds its `dt` to the time owed, up to one
-step. Once the last job is done and a step is owed, the frame starts a job
-that makes the body changes queued since and takes one step. While a job
-runs, frames go on.
+The backend steps in a background task on the engine's pool, so a frame never
+waits for it. Each frame adds its `dt` to the time owed, up to two steps, so
+the part of a frame past a step carries to the next. Capped at one step,
+frames at 40 fps owed a step only every second frame, so physics ran 20 steps
+a second at 0.67× speed with nothing to simulate. Once the last job is done
+and a step is owed, the frame starts a job that makes the body changes queued
+since and takes one step. While a job runs, frames go on.
 
 The step is 1/30 s. A project sets its own with `physics_step` (in seconds)
 in `project.json`, and code with `physics::set_step_size`, which wins over
@@ -70,7 +72,7 @@ the project and applies from the next job. A `physics_step` that isn't a
 positive number is reported, and the step stays 1/30 s. One step covers
 every world.
 
-A job never takes more than one step, and time owed past one step is
+A job never takes more than one step, and time owed past two steps is
 dropped. So when a step takes longer than the time it covers, the world runs
 in slow motion instead of falling behind, and the frame rate doesn't drop
 with it.
@@ -179,10 +181,14 @@ make snapshots. On rapier a cast finds nothing and warns once.
   `scenes/fountain.scene` and launches 2,000 cubes a second. Each casts from
   where it is to where it will be next frame, and bounces off what it meets
   (`crates/test-game/scripts/src/fountain.rs`). Once a second it prints how
-  many are alive, the rays and hits, the ns per ray, and the ns per spawn. A
-  spawn is timed where it is queued and where its components are added at the
-  frame boundary, so making the entity itself is left out. At `--fountain
-  100000`, 600k projectiles cast 450M rays/s at 720 fps.
+  many are alive, the rays and hits, the ns per ray, and how many it launched.
+  Each frame's launches are one `spawn_many` batch, and the FPS line's
+  `boundary` times building them ([spawn-many](spawn-many.md)).
+- **Only 1 projectile slot in 64 times its ray.** Two clock reads per ray cost
+  about as much as the cast, and timing every ray held `--fountain 1000000` to
+  85 fps. Sampled, it runs at 114 fps with 680M rays/s, and with
+  `--untimed-rays` at 123 to 132 fps with 700 to 735M rays/s. The ns per ray
+  still includes about one clock read, so it overstates the cast.
 - **What was tried first.** A separate query scene with its own two trees
   cost 6 to 9 ms with one tree and 2 to 3 ms with two, once settled. Pose
   buffers with a copy of every changed pose cost 2 to 4 ms while falling.

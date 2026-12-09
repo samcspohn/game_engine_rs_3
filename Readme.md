@@ -96,7 +96,8 @@ is *a registry nobody sweeps* rather than a per-entity bit tested every frame.
   `duplicate` / `destroy` run in `worlds::apply_pending` between frames,
   because growing a hierarchy reallocates the SoA a running sweep is reading.
   That is what keeps the sweep lock-free on `&World`. Destroys run first, so
-  the same boundary's spawns reuse their slots.
+  the same boundary's spawns reuse their slots, and `spawn_many` builds a
+  whole batch on the pool's threads ([spawn-many](docs/notes/spawn-many.md)).
 - **A registry knows what each entity has.** Every slot keeps a bitmask of
   the storages it has a component in, so removing or inspecting an entity
   visits its own components and not every type registered.
@@ -406,7 +407,7 @@ Notes, by area:
 | Rendering | [gpu-driven-rendering](docs/notes/gpu-driven-rendering.md), [shaders](docs/notes/shaders.md), [render-camera](docs/notes/render-camera.md), [gizmo](docs/notes/gizmo.md) |
 | GPU data path | [transform-gpu](docs/notes/transform-gpu.md), [frame-loop](docs/notes/frame-loop.md), [staging-balancer](docs/notes/staging-balancer.md), [texture-update](docs/notes/texture-update.md) |
 | Physics | [physics](docs/notes/physics.md), [physics-million-awake](docs/notes/physics-million-awake.md) |
-| Core | [reflection](docs/notes/reflection.md), [scene-file](docs/notes/scene-file.md), [inherited-scenes](docs/notes/inherited-scenes.md), [resources](docs/notes/resources.md), [packaging](docs/notes/packaging.md), [thread-pool](docs/notes/thread-pool.md), [numa-placement](docs/notes/numa-placement.md) |
+| Core | [reflection](docs/notes/reflection.md), [scene-file](docs/notes/scene-file.md), [inherited-scenes](docs/notes/inherited-scenes.md), [resources](docs/notes/resources.md), [packaging](docs/notes/packaging.md), [thread-pool](docs/notes/thread-pool.md), [numa-placement](docs/notes/numa-placement.md), [spawn-many](docs/notes/spawn-many.md) |
 | Performance | [benchmarks](docs/notes/benchmarks.md), [scatter-overlap-bench](docs/notes/scatter-overlap-bench.md) |
 
 ## Status

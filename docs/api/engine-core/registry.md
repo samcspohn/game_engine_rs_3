@@ -24,6 +24,7 @@ impl Registry<I, S, K, D>
   pub fn slot_count(&self) -> u32
   pub fn id_count(&self) -> u32
   pub fn retain(&mut self, id: I)
+  pub fn retain_n(&mut self, id: I, n: u32)
   pub fn release(&mut self, id: I)
   pub fn refcount_of(&self, id: I) -> u32
   pub fn take_redirect_updates(&mut self) -> Vec<(I, S)>

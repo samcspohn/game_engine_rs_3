@@ -510,9 +510,10 @@ impl System for Physics {
                 handle.mutate(move |w| sync(w, Entity::new(e)));
             }
         }
-        // Note: a job takes one step, so time owed past that is dropped rather than caught up.
+        // Note: a job takes one step, so time owed past two is dropped rather than caught up.
+        // Capping at one step dropped each frame's remainder, so 40 fps frames stepped 20 times a second.
         let step = step_size();
-        self.pending = (self.pending + dt).min(step);
+        self.pending = (self.pending + dt).min(2.0 * step);
         self.since += dt;
         let h = world.hierarchy();
         let start = Instant::now();

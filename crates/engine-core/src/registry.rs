@@ -130,7 +130,11 @@ impl<I: Index, S: Index, K: Eq + Hash + Clone, D> Registry<I, S, K, D> {
     }
 
     pub fn retain(&mut self, id: I) {
-        self.refcount[id.index() as usize] += 1;
+        self.retain_n(id, 1);
+    }
+
+    pub fn retain_n(&mut self, id: I, n: u32) {
+        self.refcount[id.index() as usize] += n;
     }
 
     pub fn release(&mut self, id: I) {
@@ -182,7 +186,10 @@ mod tests {
         let mut r = Reg::new();
         let (zero, one) = (r.alloc(0), r.alloc(1));
         let (a, _) = r.request("a", zero);
-        assert!(r.take_redirect_updates().is_empty(), "a fresh id is its fill");
+        assert!(
+            r.take_redirect_updates().is_empty(),
+            "a fresh id is its fill"
+        );
         r.point(a, one);
         assert_eq!(r.take_redirect_updates(), [(a, one)]);
         assert!(r.take_redirect_updates().is_empty());

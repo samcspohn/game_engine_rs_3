@@ -15,4 +15,6 @@ impl Avail
   pub fn push(&self, i: u32)
   pub fn pop(&mut self) -> Option<u32>
   pub fn len(&self) -> usize
+  pub fn extend(&mut self, ids: &[u32])
+  pub fn take(&mut self, n: usize) -> Vec<u32>
 ```

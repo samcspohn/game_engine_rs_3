@@ -1,5 +1,5 @@
 {
   "name": "test-game",
   "startup_scene": "scenes/cube.scene",
-  "physics_step": 0.03333333
+  "physics_step": 0.0166667
 }

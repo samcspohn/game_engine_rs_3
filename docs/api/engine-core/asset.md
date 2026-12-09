@@ -27,6 +27,7 @@ impl AssetRegistry
   pub fn resolve_with_material(&mut self, id: MeshId, mesh: Arc<Mesh>, material: Option<MaterialId>) -> MeshSlot
   pub fn fail(&mut self, id: MeshId)
   pub fn retain(&mut self, id: MeshId)
+  pub fn retain_n(&mut self, id: MeshId, n: u32)
   pub fn release(&mut self, id: MeshId)
   pub fn redirect_of(&self, id: MeshId) -> MeshSlot
   pub fn slot(&self, slot: MeshSlot) -> (Arc<Mesh>, MeshBounds)

@@ -8,7 +8,7 @@ one item you are changing, not the module to find out what exists.
 
 ```rust
 pub use refs::{ComponentRef, EntityRef};
-pub use world::{EntityMut, EntityView, System, World};
+pub use world::{EntityMut, EntityView, SpawnMany, System, World};
 pub trait Component: Export
 pub struct ComponentStorage<T>
 impl ComponentStorage<T>
@@ -63,6 +63,12 @@ impl ComponentRef<T>
 ### crates/engine-core/src/component/world.rs
 
 ```rust
+impl Fill for With<T, F>
+pub struct SpawnMany<'w>
+impl SpawnMany<'_>
+  pub fn with_transform(mut self, make: impl Fn(usize) -> _Transform + Send + Sync + 'static) -> Self
+  pub fn with<T>(mut self, make: impl Fn(usize) -> T + Send + Sync + 'static) -> Self where T: Component + Clone + Send + Sync + 'static,
+  pub fn build(self)
 pub struct World
 pub trait System: std::any::Any + Send
 impl World
@@ -75,6 +81,7 @@ impl World
   pub fn profile(&self, on: bool)
   pub fn entity(&self, entity: Entity) -> EntityView<'_>
   pub fn spawn(&self, t: _Transform, build: impl FnOnce(EntityMut) + Send + 'static)
+  pub fn spawn_many(&self, n: usize) -> SpawnMany<'_>
   pub fn duplicate(&self, src: EntityView, build: impl FnOnce(EntityMut) + Send + 'static)
   pub fn edit(&self, entity: Entity, build: impl FnOnce(EntityMut) + Send + 'static)
   pub fn build(&mut self, entity: Entity, build: impl FnOnce(EntityMut))

@@ -24,7 +24,7 @@ use parking_lot::Mutex;
 
 use crate::{
     reflect::Export,
-    transform::{Transform, TransformHierarchy, compute::PerfCounter},
+    transform::{ITEMS_PER_THREAD, Transform, TransformHierarchy, compute::PerfCounter},
     util::{
         parallel,
         parallel::BitmapTaskLayout,
@@ -35,7 +35,7 @@ use crate::{
 mod refs;
 mod world;
 pub use refs::{ComponentRef, EntityRef};
-pub use world::{EntityMut, EntityView, System, World};
+pub use world::{EntityMut, EntityView, SpawnMany, System, World};
 
 // ---------------------------------------------------------------------------
 // Component trait
@@ -129,13 +129,9 @@ where
         }
     }
 
-    /// Insert or overwrite the component at slot `t_idx` (the entity's
-    /// transform index). Grows storage automatically. Returns `t_idx`.
-    pub fn set(&mut self, t_idx: u32, item: T) -> u32 {
-        let idx = t_idx as usize;
+    /// Grows `data` and `active` to hold slot `idx`.
+    fn grow(&mut self, idx: usize) {
         let atomic_idx = idx >> 5;
-        let bit_idx = idx & 31;
-
         // Grow the data buffer if this index is beyond current allocation.
         // Geometric doubling (min 64 slots) keeps amortised cost O(1).
         // SAFETY: MaybeUninit<T> has no validity invariant so uninitialised
@@ -155,6 +151,16 @@ where
             self.active
                 .resize_with(atomic_idx + 1, || AtomicU32::new(0));
         }
+    }
+
+    /// Insert or overwrite the component at slot `t_idx` (the entity's
+    /// transform index). Grows storage automatically. Returns `t_idx`.
+    pub fn set(&mut self, t_idx: u32, item: T) -> u32 {
+        let idx = t_idx as usize;
+        let atomic_idx = idx >> 5;
+        let bit_idx = idx & 31;
+
+        self.grow(idx);
 
         // `&mut self`: no reader can be looking, so plain writes publish.
         let was_set = (*self.active[atomic_idx].get_mut() & (1u32 << bit_idx)) != 0;
@@ -401,6 +407,29 @@ impl<T: Component + Clone + Send + Sync + 'static> ComponentStorageTrait for Com
     fn remove(&mut self, idx: u32) {
         self.drop(idx);
     }
+    fn remove_many(&mut self, ids: &[u32], h: &TransformHierarchy) {
+        let data = SendPtr(self.data.as_mut_ptr());
+        let active = &self.active;
+        parallel::global::parallel_for_per(0..ids.len(), ITEMS_PER_THREAD, |r| {
+            let _ = &data;
+            for &idx in &ids[r] {
+                let (word, bit) = (idx as usize >> 5, 1u32 << (idx & 31));
+                if active
+                    .get(word)
+                    .is_none_or(|w| w.load(Ordering::Relaxed) & bit == 0)
+                {
+                    continue;
+                }
+                active[word].fetch_and(!bit, Ordering::Relaxed);
+                // SAFETY: the bit was set, so the slot holds a `T`, and each id is one thread's.
+                let slot = unsafe { &mut *data.0.add(idx as usize) };
+                unsafe { slot.assume_init_mut() }
+                    .get_mut()
+                    .deinit(&h.get_transform_unchecked(idx));
+                unsafe { slot.assume_init_drop() };
+            }
+        });
+    }
     fn deinit(&self, idx: u32, t: &Transform) {
         if let Some(m) = self.get(idx) {
             m.lock().deinit(t);
@@ -459,12 +488,19 @@ impl<T: Component + Clone + Send + Sync + 'static> ComponentStorageTrait for Com
     }
 }
 
+/// A pointer the pool's threads share, each writing only its own slots.
+struct SendPtr<T>(*mut T);
+unsafe impl<T> Send for SendPtr<T> {}
+unsafe impl<T> Sync for SendPtr<T> {}
+
 /// Object-safe, type-erased interface over [`ComponentStorage<T>`].
 trait ComponentStorageTrait {
     fn as_any(&self) -> &dyn std::any::Any;
     fn as_any_mut(&mut self) -> &mut dyn std::any::Any;
     /// Drop the component at `idx` without calling `deinit`.
     fn remove(&mut self, idx: u32);
+    /// Deinit and drop the component of each slot of `ids` that has one, on the pool's threads.
+    fn remove_many(&mut self, ids: &[u32], h: &TransformHierarchy);
     /// Call [`Component::deinit`] on the component at `idx`, if any.
     fn deinit(&self, idx: u32, t: &Transform);
     /// An empty storage of the same concrete type, for a destination registry
@@ -538,6 +574,73 @@ impl ComponentRegistry {
             by_type: ByType::default(),
             has: Vec::new(),
             words: 1,
+        }
+    }
+
+    /// Gives slot `ids[k]` the component `make(k)` for every k, on the pool's threads.
+    /// Note: the slots must be new, so none holds a `T` yet.
+    pub(crate) fn fill<T: Component + Clone + Send + Sync + 'static>(
+        &mut self,
+        ids: &[u32],
+        h: &TransformHierarchy,
+        init: bool,
+        make: &(dyn Fn(usize) -> T + Sync),
+    ) {
+        let (Some(&low), Some(&top)) = (ids.iter().min(), ids.iter().max()) else {
+            return;
+        };
+        let (i, _) = self.register::<T>(T::HAS_UPDATE);
+        let words = self.words;
+        if self.has.len() < (top as usize + 1) * words {
+            self.has.resize((top as usize + 1) * words, 0);
+        }
+        let has = SendPtr(self.has.as_mut_ptr());
+        let storage: &mut ComponentStorage<T> = self.storages[i]
+            .as_any_mut()
+            .downcast_mut()
+            .expect("a storage holds the type it is keyed by");
+        storage.grow(top as usize);
+        let extent = storage.extent.get_mut();
+        *extent = (*extent).max(top as usize + 1);
+        let start = storage.start.get_mut();
+        *start = (*start).min(low as usize);
+        let data = SendPtr(storage.data.as_mut_ptr());
+        let active = &storage.active;
+        let (word, bit) = (i / 64, 1u64 << (i % 64));
+        parallel::global::parallel_for_per(0..ids.len(), ITEMS_PER_THREAD, |r| {
+            let _ = (&data, &has);
+            for k in r {
+                let idx = ids[k] as usize;
+                let mut c = make(k);
+                if init {
+                    c.init(&h.get_transform_unchecked(idx as u32));
+                }
+                // SAFETY: both arrays were grown past `top`, and each slot is one thread's.
+                unsafe {
+                    data.0.add(idx).write(MaybeUninit::new(Mutex::new(c)));
+                    *has.0.add(idx * words + word) |= bit;
+                }
+                active[idx >> 5].fetch_or(1 << (idx & 31), Ordering::Relaxed);
+            }
+        });
+    }
+
+    /// Deinits and drops every component on the slots of `ids`, on the pool's threads.
+    /// Note: only the storages one of `ids` has a component in are visited.
+    pub(crate) fn remove_many(&mut self, ids: &[u32], h: &TransformHierarchy) {
+        let mut present = vec![0u64; self.words];
+        for &idx in ids {
+            let at = idx as usize * self.words;
+            if let Some(words) = self.has.get_mut(at..at + self.words) {
+                present.iter_mut().zip(&*words).for_each(|(p, w)| *p |= w);
+                words.fill(0);
+            }
+        }
+        for (w, mut bits) in present.into_iter().enumerate() {
+            while bits != 0 {
+                self.storages[w * 64 + bits.trailing_zeros() as usize].remove_many(ids, h);
+                bits &= bits - 1;
+            }
         }
     }
 
@@ -726,7 +829,7 @@ impl Entity {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::transform::{_Transform, DEFAULT_WORLD};
+    use crate::transform::{_Transform, DEFAULT_WORLD, ROOT};
     use crate::util::thread_pool;
     use crate::worlds::{self, WorldHandle};
     use std::sync::atomic::AtomicUsize;
@@ -913,10 +1016,80 @@ mod tests {
         assert_eq!(seen.load(O::Relaxed), 1, "and `deinit` ran on the way out");
     }
 
+    /// A batch builds each entity with its own transform and components, in order under the root.
+    #[test]
+    fn a_batch_spawns_each_entity_with_its_own_parts() {
+        init_pool_once();
+        let _g = test_lock();
+        let w = worlds::new_world();
+        let solo = edit(&w).new_entity(_Transform::default());
+        let at = |k: usize| glam::Vec3::X * k as f32;
+        w.spawn_many(1000)
+            .with_transform(move |k| _Transform {
+                position: at(k),
+                .._Transform::default()
+            })
+            .with(|k| Probe { id: k as u32 })
+            .build();
+        unsafe { worlds::apply_pending(&[w.clone()]) };
+        let kids: Vec<u32> = w.hierarchy().children(ROOT).collect();
+        assert_eq!((kids.len(), kids[0]), (1001, solo.id));
+        for (k, &idx) in kids[1..].iter().enumerate() {
+            let t = w.hierarchy().get_transform_unchecked(idx);
+            assert_eq!(t.lock().get_position(), at(k));
+            let e = w.entity(Entity::new(idx));
+            assert!(e.get_component(|p: &mut Probe| assert_eq!(p.id, k as u32)));
+        }
+    }
+
+    /// Destroys at one boundary run together. A repeat, or one under another, still goes once.
+    #[test]
+    fn destroys_at_one_boundary_each_go_once_and_free_their_slots() {
+        init_pool_once();
+        let _g = test_lock();
+        let w = worlds::new_world();
+        let gone = std::sync::Arc::new(AtomicUsize::new(0));
+        let probe = Watcher {
+            gone: gone.clone(),
+            ..Default::default()
+        };
+        let p = probe.clone();
+        w.spawn_many(100).with(move |_| p.clone()).build();
+        unsafe { worlds::apply_pending(&[w.clone()]) };
+        let under = _Transform {
+            parent: Some(2),
+            .._Transform::default()
+        };
+        let child = edit(&w).new_entity(under);
+        edit(&w).add_component(child, probe);
+
+        for id in [child.id, 2, 5, 5].into_iter().chain(10..60) {
+            w.destroy(Entity::new(id));
+        }
+        unsafe { worlds::apply_pending(&[w.clone()]) };
+        assert_eq!(gone.load(O::Relaxed), 53, "each deinit ran once");
+        let h = w.hierarchy();
+        let kids: Vec<u32> = h.children(ROOT).collect();
+        assert_eq!(kids.len(), 48);
+        assert!(kids.iter().all(|&k| h.is_active(k)));
+        assert_eq!(h.generation(5), Some(1));
+
+        w.spawn_many(60).build();
+        unsafe { worlds::apply_pending(&[w.clone()]) };
+        let h = w.hierarchy();
+        assert_eq!(
+            h.len(),
+            109,
+            "the 53 freed slots came back before 7 new ones"
+        );
+        assert_eq!(h.children(ROOT).count(), 108);
+    }
+
     /// ADR-0011 §6: crossing worlds is copy-and-delete, so the source keeps
     /// its subtree and the copy is a new identity in the destination.
     #[test]
     fn duplicate_copies_a_subtree_into_another_world() {
+        init_pool_once();
         let _g = test_lock();
         let (src, dst, _) = two_worlds();
         let top = edit(&src).new_entity(_Transform::default());

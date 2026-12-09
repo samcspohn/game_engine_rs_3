@@ -13,6 +13,7 @@
 
 use std::cell::SyncUnsafeCell;
 use std::collections::HashMap;
+use std::marker::PhantomData;
 use std::sync::Weak;
 use std::time::Instant;
 
@@ -43,6 +44,65 @@ enum Pending {
     Edit(Entity, Option<u32>, Build),
     Destroy(Entity, Option<u32>),
     Then(Box<dyn FnOnce(&mut World) + Send>),
+    Many(Batch),
+}
+
+/// Entities queued by [`World::spawn_many`], built together at the boundary.
+struct Batch {
+    n: usize,
+    transform: Box<dyn Fn(usize) -> _Transform + Send + Sync>,
+    components: Vec<Box<dyn Fill>>,
+}
+
+/// One component type a batch adds. A trait so one batch can hold several types.
+trait Fill: Send + Sync {
+    fn fill(&self, world: &mut World, ids: &[u32]);
+}
+
+struct With<T, F>(F, PhantomData<fn() -> T>);
+
+impl<T, F> Fill for With<T, F>
+where
+    T: Component + Clone + Send + Sync + 'static,
+    F: Fn(usize) -> T + Send + Sync,
+{
+    fn fill(&self, world: &mut World, ids: &[u32]) {
+        let init = world.simulating || T::INIT_IN_EDIT;
+        world.registry.fill(ids, &world.hierarchy, init, &self.0);
+    }
+}
+
+/// A [`World::spawn_many`] being described. Nothing is queued until [`build`](Self::build).
+#[must_use = "a batch spawns nothing until `build`"]
+pub struct SpawnMany<'w> {
+    world: &'w World,
+    batch: Batch,
+}
+
+impl SpawnMany<'_> {
+    /// The k-th entity's transform, which must have no name and no parent.
+    pub fn with_transform(
+        mut self,
+        make: impl Fn(usize) -> _Transform + Send + Sync + 'static,
+    ) -> Self {
+        self.batch.transform = Box::new(make);
+        self
+    }
+
+    /// Gives the k-th entity the component `make(k)`.
+    pub fn with<T>(mut self, make: impl Fn(usize) -> T + Send + Sync + 'static) -> Self
+    where
+        T: Component + Clone + Send + Sync + 'static,
+    {
+        self.batch
+            .components
+            .push(Box::new(With(make, PhantomData)));
+        self
+    }
+
+    pub fn build(self) {
+        self.world.pending.lock().push(Pending::Many(self.batch));
+    }
 }
 
 /// One world: a scene graph, the components over it, and whether it simulates.
@@ -137,6 +197,18 @@ impl World {
         self.pending.lock().push(Pending::Spawn(t, Box::new(build)));
     }
 
+    /// Spawn `n` unnamed entities at the root, built at the boundary on the pool's threads.
+    /// Each closure of the batch gets the entity's place in it, from 0 to `n`.
+    pub fn spawn_many(&self, n: usize) -> SpawnMany<'_> {
+        let transform = Box::new(|_| _Transform::default());
+        let batch = Batch {
+            n,
+            transform,
+            components: Vec::new(),
+        };
+        SpawnMany { world: self, batch }
+    }
+
     /// Copy `src` and everything under it into this world, at the root.
     ///
     /// A copy and not a move (ADR-0011 §6): the new subtree is a new identity,
@@ -203,15 +275,24 @@ impl World {
         let queued = std::mem::take(&mut *self.pending.lock());
         let any = !queued.is_empty();
         // Note: destroys go first, so this boundary's spawns reuse their slots.
-        for op in &queued {
-            if let &Pending::Destroy(e, g) = op
-                && self.is_current(e, g)
-            {
-                self.remove_entity(e);
-            }
+        let doomed: Vec<u32> = queued
+            .iter()
+            .filter_map(|op| match op {
+                &Pending::Destroy(e, g) if self.is_current(e, g) => Some(e.id),
+                _ => None,
+            })
+            .collect();
+        if !doomed.is_empty() {
+            let removed = self.hierarchy.remove_many(&doomed);
+            self.registry.remove_many(&removed, &self.hierarchy);
         }
         for op in queued {
             let (id, build) = match op {
+                Pending::Many(b) => {
+                    let ids = self.hierarchy.create_many(b.n, &*b.transform);
+                    b.components.iter().for_each(|c| c.fill(self, &ids));
+                    continue;
+                }
                 Pending::Spawn(t, build) => (self.new_entity(t), build),
                 Pending::Duplicate(src, e, build) => (self.copy_subtree(&src, e.id, ROOT), build),
                 Pending::Edit(e, g, build) if self.is_current(e, g) => (e, build),
@@ -544,6 +625,8 @@ mod tests {
     /// `then` is how a destroy says it has landed, so it must run after it.
     #[test]
     fn then_runs_in_queue_order_after_what_came_before() {
+        // Note: destroys at the boundary run on the pool.
+        let _ = crate::util::parallel::global::init(crate::util::parallel::BackendKind::MyPool, 4);
         let w = crate::worlds::new_world();
         let world = unsafe { w.get_mut() };
         let e = world.new_entity(_Transform::default());
@@ -583,6 +666,8 @@ mod tests {
     /// entity that died, and must not land on the one that took its slot.
     #[test]
     fn a_queued_edit_skips_the_slot_s_next_occupant() {
+        // Note: destroys at the boundary run on the pool.
+        let _ = crate::util::parallel::global::init(crate::util::parallel::BackendKind::MyPool, 4);
         let w = crate::worlds::new_world();
         let world = unsafe { w.get_mut() };
         let e = world.new_entity(_Transform::default());

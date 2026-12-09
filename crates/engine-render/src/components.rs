@@ -5,11 +5,8 @@
 //! [`MeshRenderer`].
 
 use std::path::Path;
-use std::sync::OnceLock;
 
 use parking_lot::Mutex;
-
-use std::collections::HashMap;
 
 use engine_core::asset::{self, MeshId};
 use engine_core::material::{self, MaterialId};
@@ -75,6 +72,18 @@ impl MeshRenderer {
     pub fn new(path: impl AsRef<Path>) -> Self {
         Self {
             mesh_id: asset::request_path(path.as_ref()),
+            material: None,
+        }
+    }
+}
+
+impl MeshRenderer {
+    /// Renderers of `mesh` for `World::spawn_many(n)`, with all `n` references taken in one lock.
+    /// Note: the closure must be called `n` times, as the batch does.
+    pub fn many(mesh: MeshId, n: usize) -> impl Fn(usize) -> Self + Send + Sync + 'static {
+        asset::global().lock().retain_n(mesh, n as u32);
+        move |_| Self {
+            mesh_id: mesh,
             material: None,
         }
     }
@@ -199,30 +208,43 @@ impl Component for MeshRenderer {
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// The queue is static so `init` can reach it without `RenderContext`.
-static SPAWN_QUEUE: OnceLock<Mutex<HashMap<WorldId, Vec<[u32; 3]>>>> = OnceLock::new();
+/// Note: a slot's records stay in one shard, so its destroy and its next spawn keep their order.
+static SPAWN_QUEUE: [Shard; SHARDS] = [const { Shard(Mutex::new(Vec::new())) }; SHARDS];
+const SHARDS: usize = 64;
 
-fn spawn_queue() -> &'static Mutex<HashMap<WorldId, Vec<[u32; 3]>>> {
-    SPAWN_QUEUE.get_or_init(|| Mutex::new(HashMap::new()))
-}
+#[repr(align(128))]
+struct Shard(Mutex<Vec<(WorldId, [u32; 3])>>);
 
 fn push_spawn(world: WorldId, transform_id: u32, mesh_id: u32, material_word: u32) {
-    spawn_queue()
+    let shard = &SPAWN_QUEUE[(transform_id as usize >> 6) % SHARDS];
+    shard
+        .0
         .lock()
-        .entry(world)
-        .or_default()
-        .push([transform_id, mesh_id, material_word]);
+        .push((world, [transform_id, mesh_id, material_word]));
 }
 
 /// An undrawn world's records are left queued until a camera shows it.
 pub(crate) fn take_spawns(world: WorldId) -> Vec<[u32; 3]> {
-    spawn_queue().lock().remove(&world).unwrap_or_default()
+    let mut out = Vec::new();
+    for shard in &SPAWN_QUEUE {
+        shard.0.lock().retain(|&(w, r)| {
+            w != world || {
+                out.push(r);
+                false
+            }
+        });
+    }
+    out
 }
 
 /// Dead-world records are dropped to avoid a reused world id.
 pub(crate) fn forget_dead_worlds(live: &[engine_core::WorldHandle]) {
-    spawn_queue()
-        .lock()
-        .retain(|id, _| live.iter().any(|w| w.id() == *id));
+    for shard in &SPAWN_QUEUE {
+        shard
+            .0
+            .lock()
+            .retain(|(id, _)| live.iter().any(|w| w.id() == *id));
+    }
 }
 
 #[cfg(test)]

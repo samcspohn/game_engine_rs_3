@@ -463,6 +463,23 @@ pub mod global {
         pool().parallel_for_split(range, split, body)
     }
 
+    /// [`parallel_for`] on one thread per `per_thread` items, so a small range stays on this thread.
+    /// Note: the pool otherwise recruits a worker per item, which costs more than light items do.
+    pub fn parallel_for_per<F>(range: Range<usize>, per_thread: usize, body: F)
+    where
+        F: Fn(Range<usize>) + Sync + Send,
+    {
+        let threads = range.len().div_ceil(per_thread);
+        parallel_for_split(
+            range,
+            Split {
+                threads,
+                ..Split::DEFAULT
+            },
+            body,
+        )
+    }
+
     /// Fire-and-forget background task on the global pool (see
     /// [`Pool::spawn_background`]). Panics if `init` was not called.
     #[inline]

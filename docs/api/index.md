@@ -21,18 +21,18 @@ inside it.
 | `editor::new_project` | [editor/new_project.md](editor/new_project.md) | 110 | — |
 | `editor::settings` | [editor/settings.md](editor/settings.md) | 111 | `Settings` |
 | `engine` | [engine.md](engine.md) | 386 | — |
-| `engine-core::component` | [engine-core/component.md](engine-core/component.md) | 1354 | `Component`, `ComponentRef`, `ComponentRegistry`, `ComponentStorage`, `Entity`, `EntityMut`, `EntityRef`, `EntityView`, `System`, `World` |
+| `engine-core::component` | [engine-core/component.md](engine-core/component.md) | 1453 | `Component`, `ComponentRef`, `ComponentRegistry`, `ComponentStorage`, `Entity`, `EntityMut`, `EntityRef`, `EntityView`, `SpawnMany`, `System`, `World` |
 | `engine-core::mesh` | [engine-core/mesh.md](engine-core/mesh.md) | 223 | `Aabb`, `Mesh`, `Vertex` |
-| `engine-core::transform` | [engine-core/transform.md](engine-core/transform.md) | 1321 | `Children`, `Dirty`, `Lookup`, `Name`, `Path`, `PerfCounter`, `PerfCounterDisplay`, `StaticPerfCounters`, `Symbol`, `Transform`, `TransformGuard`, `TransformHierarchy`, `WorldId`, `_Transform` |
-| `engine-core::util` | [engine-core/util/index.md](engine-core/util/index.md) | 817 | `Avail`, `BackendKind`, `BitmapTaskLayout`, `Config`, `Container`, `Cpu`, `DispatchTiming`, `MempolicyGuard`, `NumaNode`, `NumaTopology`, `Placed`, `Pool`, `PoolConfig`, `Scope`, +6 more |
-| `engine-core::asset` | [engine-core/asset.md](engine-core/asset.md) | 440 | `AssetRegistry`, `MeshBounds`, `MeshId`, `MeshSlot` |
+| `engine-core::transform` | [engine-core/transform.md](engine-core/transform.md) | 1325 | `Children`, `Dirty`, `Lookup`, `Name`, `Path`, `PerfCounter`, `PerfCounterDisplay`, `StaticPerfCounters`, `Symbol`, `Transform`, `TransformGuard`, `TransformHierarchy`, `WorldId`, `_Transform` |
+| `engine-core::util` | [engine-core/util/index.md](engine-core/util/index.md) | 828 | `Avail`, `BackendKind`, `BitmapTaskLayout`, `Config`, `Container`, `Cpu`, `DispatchTiming`, `MempolicyGuard`, `NumaNode`, `NumaTopology`, `Placed`, `Pool`, `PoolConfig`, `Scope`, +6 more |
+| `engine-core::asset` | [engine-core/asset.md](engine-core/asset.md) | 452 | `AssetRegistry`, `MeshBounds`, `MeshId`, `MeshSlot` |
 | `engine-core::asset_type` | [engine-core/asset_type.md](engine-core/asset_type.md) | 152 | `AssetType` |
 | `engine-core::inherit` | [engine-core/inherit.md](engine-core/inherit.md) | 186 | `Edit`, `SceneInstance` |
 | `engine-core::lib` | [engine-core/lib.md](engine-core/lib.md) | 215 | `App` |
 | `engine-core::material` | [engine-core/material.md](engine-core/material.md) | 463 | `MaterialData`, `MaterialId`, `MaterialRegistry`, `MaterialSlot` |
 | `engine-core::project` | [engine-core/project.md](engine-core/project.md) | 142 | `Settings` |
 | `engine-core::reflect` | [engine-core/reflect.md](engine-core/reflect.md) | 302 | `AssetKind`, `AssetRef`, `Export`, `Exportable`, `PropertyInfo`, `Value`, `ValueKind` |
-| `engine-core::registry` | [engine-core/registry.md](engine-core/registry.md) | 263 | `Index`, `Registry` |
+| `engine-core::registry` | [engine-core/registry.md](engine-core/registry.md) | 274 | `Index`, `Registry` |
 | `engine-core::resource` | [engine-core/resource.md](engine-core/resource.md) | 353 | `Res`, `ResId`, `Resource` |
 | `engine-core::scene_asset` | [engine-core/scene_asset.md](engine-core/scene_asset.md) | 338 | `BaseNode`, `MeshRendererProxy`, `SceneId`, `SceneLoadState`, `SceneTemplate` |
 | `engine-core::scene_file` | [engine-core/scene_file.md](engine-core/scene_file.md) | 256 | `Snapshot` |
@@ -55,7 +55,7 @@ inside it.
 | `engine-render::ui` | [engine-render/ui/index.md](engine-render/ui/index.md) | 1089 | `BarMenu`, `Button`, `ButtonStyle`, `Checkbox`, `CheckboxStyle`, `DockSpace`, `DockStyle`, `Drag`, `DragNode`, `DragPanel`, `DropMark`, `Dropped`, `Event`, `Events`, +48 more |
 | `engine-render::camera` | [engine-render/camera.md](engine-render/camera.md) | 1274 | `CameraHandle`, `CameraResolution`, `CameraSceneResources`, `CameraState`, `DrawPlan`, `RenderCamera`, `WorldSource` |
 | `engine-render::capture` | [engine-render/capture.md](engine-render/capture.md) | 115 | — |
-| `engine-render::components` | [engine-render/components.md](engine-render/components.md) | 194 | `MeshRenderer` |
+| `engine-render::components` | [engine-render/components.md](engine-render/components.md) | 221 | `MeshRenderer` |
 | `engine-render::frame` | [engine-render/frame.md](engine-render/frame.md) | 348 | — |
 | `engine-render::frame_slot` | [engine-render/frame_slot.md](engine-render/frame_slot.md) | 145 | — |
 | `engine-render::gizmo` | [engine-render/gizmo.md](engine-render/gizmo.md) | 135 | `GizmoMode`, `Released` |

@@ -40,6 +40,7 @@ pub fn reserve_from(from: usize)
 pub fn slot() -> usize
 pub fn parallel_for<F>(range: Range<usize>, body: F) where F: Fn(Range<usize>) + Sync + Send,
 pub fn parallel_for_split<F>(range: Range<usize>, split: Split, body: F) where F: Fn(Range<usize>) + Sync + Send,
+pub fn parallel_for_per<F>(range: Range<usize>, per_thread: usize, body: F) where F: Fn(Range<usize>) + Sync + Send,
 pub fn spawn_background<F>(f: F) where F: FnOnce() + Send + 'static,
 pub use global::parallel_for;
 pub fn bitmap_task_layout(n_words: usize) -> BitmapTaskLayout

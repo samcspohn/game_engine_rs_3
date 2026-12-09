@@ -113,6 +113,9 @@ fn thread_shard_slot() -> usize {
     SLOT.with(|s| *s)
 }
 
+/// Slots each pool thread takes in a batch spawn or destroy.
+pub(crate) const ITEMS_PER_THREAD: usize = 256;
+
 /// No slot: the end of a sibling or child list.
 const NONE: u32 = u32::MAX;
 
@@ -128,6 +131,21 @@ struct TransformMeta {
     prev: u32,
     next: u32,
     name: Name,
+}
+
+impl TransformMeta {
+    /// An unnamed slot with no children, under `parent` between `prev` and `next`.
+    const fn at(parent: u32, prev: u32, next: u32) -> Self {
+        let (first, last, name) = (NONE, NONE, Name::NONE);
+        Self {
+            parent,
+            first,
+            last,
+            prev,
+            next,
+            name,
+        }
+    }
 }
 
 /// A slot's children in order. Same aliasing contract as
@@ -805,18 +823,120 @@ impl TransformHierarchy {
         for &idx in &removed {
             // Held one at a time, and `t`'s was dropped above: nothing here
             // takes a second slot's lock while holding the first.
-            let g = self._lock_internal(idx);
+            let _g = self._lock_internal(idx);
             // Not recorded as an enable change: the slot is about to lose its
             // components, and `World::remove_entity` notifies them itself
             // while they are still there to scatter their own sentinel.
             self.active[idx as usize >> 5].fetch_and(!(1 << (idx & 31)), Ordering::Relaxed);
-            self.has_children[idx as usize >> 5].fetch_and(!(1 << (idx & 31)), Ordering::Relaxed);
-            self.dirty.all(idx);
-            let m = self.get_meta(&g);
-            (m.first, m.last) = (NONE, NONE);
-            self.generations[idx as usize].fetch_add(1, Ordering::Relaxed);
+            self.free(idx);
             self.avail.push(idx);
         }
+        removed
+    }
+
+    /// Marks removed slot `idx` free, so refs to its old occupant go stale.
+    fn free(&self, idx: u32) {
+        self.has_children[idx as usize >> 5].fetch_and(!(1 << (idx & 31)), Ordering::Relaxed);
+        self.dirty.all(idx);
+        let m = self._meta(idx);
+        (m.first, m.last) = (NONE, NONE);
+        self.generations[idx as usize].fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// `n` new slots at the root, the k-th set from `make(k)`, on the pool's threads.
+    /// Note: they are linked in order as the root's last children.
+    pub(crate) fn create_many(
+        &mut self,
+        n: usize,
+        make: &(dyn Fn(usize) -> _Transform + Sync),
+    ) -> Vec<u32> {
+        if n == 0 {
+            return Vec::new();
+        }
+        let mut ids = self.avail.take(n);
+        let fresh = self.len();
+        let len = fresh + n - ids.len();
+        ids.extend(fresh as u32..len as u32);
+        self.mutexes.resize_with(len, || Mutex::new(()));
+        self.positions
+            .resize_with(len, || SyncUnsafeCell::new(Vec3::ZERO));
+        self.rotations
+            .resize_with(len, || SyncUnsafeCell::new(Quat::IDENTITY));
+        self.scales
+            .resize_with(len, || SyncUnsafeCell::new(Vec3::ONE));
+        self.metadata.resize_with(len, || {
+            SyncUnsafeCell::new(TransformMeta::at(ROOT, NONE, NONE))
+        });
+        self.generations.resize_with(len, || AtomicU32::new(0));
+        while self.dirty.len() < len.div_ceil(32) {
+            self.has_children.push(AtomicU32::new(0));
+            self.dirty.push();
+            self.active.push(AtomicU32::new(0));
+        }
+        let last = self._meta(ROOT).last;
+        let (h, list) = (&*self, &ids);
+        parallel::global::parallel_for_per(0..n, ITEMS_PER_THREAD, |r| {
+            for k in r {
+                let (idx, t) = (list[k], make(k));
+                assert!(
+                    t.parent.is_none() && t.name.is_none(),
+                    "spawn_many makes unnamed entities at the root"
+                );
+                (*h._position(idx), *h._rotation(idx), *h._scale(idx)) =
+                    (t.position, t.rotation, t.scale);
+                let prev = if k == 0 { last } else { list[k - 1] };
+                *h._meta(idx) =
+                    TransformMeta::at(ROOT, prev, list.get(k + 1).copied().unwrap_or(NONE));
+                h.active[idx as usize >> 5].fetch_or(1 << (idx & 31), Ordering::Relaxed);
+                h.dirty.all(idx);
+                // Note: a fresh slot's parent on the GPU is already zero, which is the root.
+                if (idx as usize) < fresh {
+                    h.parent_stream.record(idx);
+                }
+            }
+        });
+        match last {
+            NONE => self._meta(ROOT).first = ids[0],
+            p => self._meta(p).next = ids[0],
+        }
+        self._meta(ROOT).last = ids[n - 1];
+        self.has_children[0].fetch_or(1, Ordering::Relaxed);
+        ids
+    }
+
+    /// Removes every live slot of `tops` and everything below it, and returns the removed slots.
+    /// Note: unlinking runs on this thread and the rest on the pool's.
+    pub(crate) fn remove_many(&mut self, tops: &[u32]) -> Vec<u32> {
+        let mut removed = Vec::with_capacity(tops.len());
+        for &t in tops {
+            assert_ne!(t, ROOT, "the hierarchy root cannot be removed");
+            if !self.get_active(t) {
+                continue;
+            }
+            let mut i = removed.len();
+            removed.push(t);
+            while let Some(&x) = removed.get(i) {
+                self.active[x as usize >> 5].fetch_and(!(1 << (x & 31)), Ordering::Relaxed);
+                removed.extend(self.children(x));
+                i += 1;
+            }
+            self.unlink(t);
+        }
+        let mut names = None;
+        for &idx in &removed {
+            let m = self._meta(idx);
+            if !m.name.is_none() {
+                names
+                    .get_or_insert_with(|| self.names.write())
+                    .release(m.parent, m.name);
+            }
+        }
+        drop(names);
+        let (h, r) = (&*self, &removed);
+        parallel::global::parallel_for_per(0..r.len(), ITEMS_PER_THREAD, |range| {
+            r[range].iter().for_each(|&idx| h.free(idx))
+        });
+        self.avail.extend(&removed);
         removed
     }
 

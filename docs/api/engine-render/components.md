@@ -11,6 +11,8 @@ pub struct MeshRenderer
 impl Clone for MeshRenderer
 impl MeshRenderer
   pub fn new(path: impl AsRef<Path>) -> Self
+impl MeshRenderer
+  pub fn many(mesh: MeshId, n: usize) -> impl Fn(usize) -> Self + Send + Sync + 'static
 impl Default for MeshRenderer
 impl MeshRenderer
   pub fn from_id(mesh_id: MeshId) -> Self

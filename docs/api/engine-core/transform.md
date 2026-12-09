@@ -34,6 +34,7 @@ impl Default for StaticPerfCounters
 pub use name::{Lookup, Name, Path, Symbol};
 pub const ROOT: u32 = 0;
 impl ParentStream
+impl TransformMeta
 pub struct Children<'a>
 impl Iterator for Children<'_>
 impl DoubleEndedIterator for Children<'_>

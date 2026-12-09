@@ -205,6 +205,11 @@ impl AssetRegistry {
         self.reg.retain(id);
     }
 
+    /// Add `n` references at once.
+    pub fn retain_n(&mut self, id: MeshId, n: u32) {
+        self.reg.retain_n(id, n);
+    }
+
     /// Drop one reference. Slot reclamation on zero is deferred (geometry is
     /// retained append-only for now).
     pub fn release(&mut self, id: MeshId) {

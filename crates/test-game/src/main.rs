@@ -88,6 +88,10 @@ struct Args {
     /// Loads the fountain scene and launches this many ray-casting cubes a second.
     #[arg(long)]
     fountain: Option<f32>,
+
+    /// Stops the fountain timing its ray casts.
+    #[arg(long, default_value_t = false)]
+    untimed_rays: bool,
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -317,12 +321,13 @@ fn load_startup(root: &WorldHandle) {
     load_scene(path, root);
 }
 
-fn load_fountain(rate: f32, root: &WorldHandle) {
+fn load_fountain(rate: f32, time_rays: bool, root: &WorldHandle) {
     load_scene(std::path::Path::new("scenes/fountain.scene"), root);
     // SAFETY: the window has not started, so nothing is reading this world.
     let world = unsafe { root.get_mut() };
     for (_, f) in world.get_all_components::<test_game_scripts::Fountain>() {
-        f.lock().rate = rate;
+        let mut f = f.lock();
+        (f.rate, f.time_rays) = (rate, time_rays);
     }
 }
 
@@ -389,7 +394,7 @@ fn main() {
         _ if let Some(n) = args.physics => {
             build_physics_scene(n, args.piles, args.physics_shape, args.terrain, &root)
         }
-        _ if let Some(rate) = args.fountain => load_fountain(rate, &root),
+        _ if let Some(rate) = args.fountain => load_fountain(rate, !args.untimed_rays, &root),
         1 => load_startup(&root),
         n => {
             build_grid_scene(n, args.static_scene, &root);

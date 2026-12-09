@@ -507,6 +507,8 @@ struct FrameStats {
     staging_parents: PhaseAcc,
     staging_steps: PhaseAcc,
     sim_update: PhaseAcc,
+    /// Applying queued spawns, destroys and edits at the frame boundary.
+    boundary: PhaseAcc,
     /// Per-GPU-stage times from the in-CB timestamp queries (see
     /// `frame_slot::ts` for the stage layout): `[seam, scatter, mvp1,
     /// raster1, hiz, mvp2, raster2, blit]`. `seam` is not this frame's
@@ -550,6 +552,7 @@ impl FrameStats {
             staging_parents: PhaseAcc::default(),
             staging_steps: PhaseAcc::default(),
             sim_update: PhaseAcc::default(),
+            boundary: PhaseAcc::default(),
             gpu_stages: [PhaseAcc::default(); 8],
             gpu_total: PhaseAcc::default(),
             scatter_by_slot: [PhaseAcc::default(); STAGING_SLOTS],
@@ -654,7 +657,7 @@ impl FrameStats {
         if elapsed >= FPS_WINDOW_TIME {
             let fps = self.frame_count as f64 / elapsed.as_secs_f64();
             println!(
-                "FPS: {:.0}  ({:.3} ms/frame)  [wait={} staging={}] | us min/avg/max  acquire {} | host_wait_compute {} | host_staging {} [locks {} | setup {} | parallel {} | parents {} | steps {}] | sim_update {}",
+                "FPS: {:.0}  ({:.3} ms/frame)  [wait={} staging={}] | us min/avg/max  acquire {} | host_wait_compute {} | host_staging {} [locks {} | setup {} | parallel {} | parents {} | steps {}] | sim_update {} | boundary {}",
                 fps,
                 1000.0 / fps,
                 wait_mode,
@@ -668,6 +671,7 @@ impl FrameStats {
                 self.staging_parents.fmt_us(),
                 self.staging_steps.fmt_us(),
                 self.sim_update.fmt_us(),
+                self.boundary.fmt_us(),
             );
             println!(
                 "  gpu us min/avg/max  seam {} | scatter {} | mvp1 {} | raster1 {} | hiz {} | mvp2 {} | raster2 {} | blit {} | total {}",
@@ -722,6 +726,7 @@ impl FrameStats {
             self.staging_parents = PhaseAcc::default();
             self.staging_steps = PhaseAcc::default();
             self.sim_update = PhaseAcc::default();
+            self.boundary = PhaseAcc::default();
             self.gpu_stages = [PhaseAcc::default(); 8];
             self.gpu_total = PhaseAcc::default();
             self.scatter_by_slot = [PhaseAcc::default(); STAGING_SLOTS];
@@ -1266,8 +1271,12 @@ impl ApplicationHandler for RenderApp {
         // ── Boundary, the only point where `&mut World` is safe ─────────────
         let mut rebuild = rcx.retire_worlds();
         let live = worlds::live();
+        let boundary = Instant::now();
         // SAFETY: no sweep is running and nothing holds a `&World` from one.
         unsafe { worlds::apply_pending(&live) };
+        self.fps
+            .boundary
+            .record(boundary.elapsed().as_nanos() as u64);
         components::forget_dead_worlds(&live);
         notify_instantiations();
 
